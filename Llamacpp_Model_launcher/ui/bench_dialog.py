@@ -56,6 +56,28 @@ _JSON_TO_SERVER = {
     'tensor_split': ('-ts', lambda v: str(v).replace('/', ',')),
     'flash_attn': ('-fa', lambda v: {1: 'on', 0: 'off', -1: 'auto', True: 'on', False: 'off'}.get(v, str(v))),
     'main_gpu': ('-mg', str),
+    'load_mode': ('-lm', str),
+    'lazy_mode': ('-lzm', str),
+    'devices': ('-dev', lambda v: str(v).replace('/', ',')),
+    'tensor_buft_overrides': ('-ot', lambda v: str(v).replace(';', ',')),
+    # Switches: None = add the flag, 'REMOVE' = drop it
+    'no_kv_offload': ('-nkvo', lambda v: None if v else 'REMOVE'),
+    'no_host': ('--no-host', lambda v: None if v else 'REMOVE'),
+    'no_op_offload': ('--no-op-offload', lambda v: None if v else 'REMOVE'),
+}
+
+# Values meaning "llama.cpp default", applied as removal of the flag instead of writing it out
+_DEFAULT_VALUES = {'devices': 'auto', 'tensor_buft_overrides': 'none'}
+
+# Fields applied when the tested value differs from the model's current one even if it was not swept
+# (e.g. the user typed a single '-lm dio' in the dialog). server flag aliases used for the comparison.
+_COMPARE_FIELDS = {
+    'load_mode': (('-lm', '--load-mode'), 'auto'),
+    'lazy_mode': (('-lzm', '--lazy-mode'), 'auto'),
+    'split_mode': (('-sm', '--split-mode'), 'layer'),
+    'type_k': (('-ctk', '--cache-type-k'), 'f16'),
+    'type_v': (('-ctv', '--cache-type-v'), 'f16'),
+    'n_ubatch': (('-ub', '--ubatch-size'), '512'),
 }
 
 _NON_CONFIG_FIELDS = {'build_commit', 'build_number', 'cpu_info', 'gpu_info', 'backends', 'model_filename',
@@ -328,17 +350,32 @@ class BenchDialog(QDialog):
             QMessageBox.information(self, "llama-bench", "No result matches the selected metric.")
             return
         params = {}
-        for field in self._varying_fields():
-            if field in _JSON_TO_SERVER:
-                flag, convert = _JSON_TO_SERVER[field]
-                params[flag] = convert(best[field])
+        varying = set(self._varying_fields())
+        for field, (flag, convert) in _JSON_TO_SERVER.items():
+            if field not in best:
+                continue
+            if field not in varying:
+                if field not in _COMPARE_FIELDS:
+                    continue
+                aliases, default = _COMPARE_FIELDS[field]
+                current = self._model_value(aliases) or default
+                if str(best[field]) == current:
+                    continue
+            value = best[field]
+            params[flag] = 'REMOVE' if _DEFAULT_VALUES.get(field) == value else convert(value)
         if not params:
             QMessageBox.information(self, "llama-bench",
                                     "The best result does not change any server option that can be applied.")
             return
         self.apply_params.emit(params)
+        lines = [f"{k}  (removed)" if v == 'REMOVE' else f"{k} {v}" if v is not None else k
+                 for k, v in params.items()]
+        note = ""
+        if 'load_mode' in varying:
+            note = ("\n\nNote: -lm mainly changes model LOADING time, which llama-bench does not measure. "
+                    "Differences in t/s between load modes are usually within run-to-run noise.")
         QMessageBox.information(self, "llama-bench",
-                                "Applied to the editor:\n" + '\n'.join(f"{k} {v}" for k, v in params.items()) +
+                                "Applied to the editor:\n" + '\n'.join(lines) + note +
                                 "\n\nPress Save to keep them.")
 
     def _record_history(self, record):

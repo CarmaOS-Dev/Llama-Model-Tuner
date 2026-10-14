@@ -13,6 +13,7 @@ All notable changes to this project will be documented in this file.
 - **Editor restored after a failed, cancelled or discarded run** instead of being left with probe values (`-ngl 1`, `-c 4096`...)
 - **Stale result from a previous run** (possibly of another model) could be offered again; the snapshot is now reset at the start of every run
 - Saved configuration keeps the user's own `-lv` verbosity instead of the wizard's probe value
+- **llama-bench "Apply Best" now applies `-lm`** (and `-lzm`, `-dev`, `-ot`, `-nkvo`, `--no-host`, `--no-op-offload`), replacing any `--load-mode` alias; also applies a single tested value that differs from the model's (e.g. `-lm dio` typed in the dialog)
 
 ### Added
 - **Build introspection** (`core/llama_cli.py`): parses `llama-server --help`/`--version`; migrates obsolete flags on load, warns about unrecognised ones, collapses duplicated aliases, and feeds a "Detected in your llama.cpp build" group to the Commands browser
