@@ -181,14 +181,19 @@ class MainWindow(QWidget):
         if self.benchmark_timeout_timer and self.benchmark_timeout_timer.isActive():
             self.benchmark_timeout_timer.stop()
 
+        self._benchmark_result_pending = False  # ignore a benchmark result arriving after the cancel
         self.unload_model()
         self.left_panel.show_output_view()
         self.left_panel.set_tuning_mode(False)
         self.update_button_states()
 
+        # Undo the probe values the wizard wrote into the editor
+        if getattr(self, '_wizard_original_params', None):
+            self._restore_original_params()
+            self.left_panel.append_output("[WIZARD] Original configuration restored.")
+
         # Step 4: Clean up snapshot on cancel
-        if hasattr(self, '_wizard_env_vars'): del self._wizard_env_vars
-        if hasattr(self, '_wizard_llamacpp_dir'): del self._wizard_llamacpp_dir
+        self._cleanup_wizard_snapshots()
 
     def log_diagnostic(self, message):
         # Print to console for debugging
@@ -1370,6 +1375,12 @@ class MainWindow(QWidget):
                                  "Tuning requires the 'Executable' and a model path ('-m') to be set in the editor.");
             self._cancel_tuning_wizard()
             return
+        # Start every run clean: a stale snapshot from a previous run (or another model!) must never be
+        # offered as this run's result, and the original editor state is kept to restore on failure/cancel.
+        self.best_params_snapshot = ""
+        self._wizard_original_params = self.right_panel.get_parameters()
+        self._wizard_was_dirty = self.is_dirty
+
         if "--jinja" not in current_params:
             self.left_panel.append_output("[INFO] --jinja flag not found. It will be added for the tuning process.")
             self.right_panel.add_parameter_row("--jinja", None)
@@ -1518,15 +1529,81 @@ class MainWindow(QWidget):
         self.left_panel.set_tuning_mode(False)
         self.update_button_states()
         if self.best_params_snapshot:
-            if QMessageBox.question(self, "Tuning Complete", "Keep the optimal parameters found by the wizard?",
-                                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                                    QMessageBox.StandardButton.Yes) == QMessageBox.StandardButton.Yes:
-                self._restore_params_from_snapshot()
+            best = getattr(self.wizard, 'best_config', {}) if self.wizard else {}
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Icon.Question)
+            box.setWindowTitle("Tuning Complete")
+            box.setText(f"Best configuration found: {best.get('tps', 0.0):.2f} t/s generation.\n\n"
+                        "Save it to the models file?")
+            box.setInformativeText(self._best_params_command())
+            save_btn = box.addButton("Save to Models File", QMessageBox.ButtonRole.AcceptRole)
+            apply_btn = box.addButton("Apply to Editor Only", QMessageBox.ButtonRole.ActionRole)
+            box.addButton("Discard", QMessageBox.ButtonRole.RejectRole)
+            box.setDefaultButton(save_btn)
+            box.exec()
+            if box.clickedButton() == save_btn:
+                self._apply_best_params_to_editor()
+                self.save_parameters()
+                self.left_panel.append_output("[WIZARD] Best configuration saved to the models file.")
+            elif box.clickedButton() == apply_btn:
+                self._apply_best_params_to_editor()
                 self.right_panel._mark_as_dirty()
+                self.left_panel.append_output("[WIZARD] Best configuration applied to the editor (not saved yet).")
+            else:
+                self._restore_original_params()
+                self.left_panel.append_output("[WIZARD] Result discarded. Original configuration restored.")
+        else:
+            # Failed/aborted run: don't leave the editor full of probe values (-ngl 1, -c 4096, ...)
+            self._restore_original_params()
+            self.left_panel.append_output("[WIZARD] Tuning did not produce a result. Original configuration restored.")
 
         # Step 4: Clean up snapshot so stale values don't leak into future runs
-        if hasattr(self, '_wizard_env_vars'): del self._wizard_env_vars
-        if hasattr(self, '_wizard_llamacpp_dir'): del self._wizard_llamacpp_dir
+        self._cleanup_wizard_snapshots()
+
+    def _cleanup_wizard_snapshots(self):
+        for attr in ('_wizard_env_vars', '_wizard_llamacpp_dir', '_wizard_original_params', '_wizard_was_dirty'):
+            if hasattr(self, attr):
+                delattr(self, attr)
+
+    # Settings the wizard only needs while probing; the saved command keeps the user's own value.
+    _WIZARD_ONLY_FLAGS = ('-lv', '--verbosity', '--log-verbosity')
+
+    def _best_params_list(self):
+        """The best snapshot with wizard-only probe flags reverted to the user's original values."""
+        params = self.command_builder.parse(self.best_params_snapshot)
+        original = {p.key: p.value for p in getattr(self, '_wizard_original_params', [])}
+        result = []
+        for p in params:
+            if p.key in self._WIZARD_ONLY_FLAGS:
+                if p.key not in original:
+                    continue
+                p = Parameter(p.key, original[p.key])
+            result.append(p)
+        return result
+
+    def _best_params_command(self):
+        return self.command_builder.build(self._best_params_list())
+
+    def _apply_best_params_to_editor(self):
+        self.right_panel.populate(
+            self._best_params_list(),
+            self.right_panel.get_model_name(),
+            getattr(self, '_wizard_env_vars', self.right_panel.get_env_vars()),
+            getattr(self, '_wizard_llamacpp_dir', self.right_panel.get_llamacpp_dir()),
+        )
+
+    def _restore_original_params(self):
+        original = getattr(self, '_wizard_original_params', None)
+        if not original:
+            return
+        self.right_panel.populate(
+            original,
+            self.right_panel.get_model_name(),
+            getattr(self, '_wizard_env_vars', self.right_panel.get_env_vars()),
+            getattr(self, '_wizard_llamacpp_dir', self.right_panel.get_llamacpp_dir()),
+        )
+        if getattr(self, '_wizard_was_dirty', False):
+            self.right_panel._mark_as_dirty()
 
     def _update_editor_params(self, params_to_update):
         current_params_list = self.right_panel.get_parameters()

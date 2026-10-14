@@ -293,6 +293,7 @@ You can create your own model_file.txt from scratch or save the model_file_examp
     *   **Better measurements** — 1 warm-up + 3 runs with prompt cache disabled, median of generation (TG) and prompt processing (PP) t/s plus draft acceptance rate. Every result is appended to `benchmark_history.jsonl`
     *   **MTP detection from GGUF metadata** — a tiny GGUF header reader detects Multi-Token-Prediction layers (`--spec-type draft-mtp` crashes the server on models without them), MoE experts and the right `--spec-type` for draft models (DFlash, EAGLE3, MTP assistant). Model architecture no longer guessed from the file name
     *   **New Benchmark button (llama-bench)** — sweep dialog pre-filled from the selected model: comma lists/ranges for `-sm`, `-ub`, `-fa`, `-ctk/-ctv`, `-t`, `-ncmoe`, `-d` (context depth)... with a sortable pp/tg table and **Apply Best to Editor**
+    *   **Tune Model saves the best configuration** — the final dialog offers *Save to Models File* (default), *Apply to Editor Only* or *Discard*; failed/cancelled/discarded runs restore the original configuration instead of leaving probe values (`-ngl 1`, `-c 4096`) in the editor, and a previous run's result can no longer be offered again
     *   Tuning Assistant panel is now scrollable; KV probe uses `-np 1` (llama-server now defaults to automatic slots)
 
     > 🤖 All changes implemented by Claude Code (Claude Opus 5.5)

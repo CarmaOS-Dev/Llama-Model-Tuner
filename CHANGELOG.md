@@ -8,7 +8,11 @@ All notable changes to this project will be documented in this file.
 - **Server refused to start after tuning**: the wizard's default `--no-mmap` optimization is rejected by current llama-server builds (`--no-mmap`/`--mmap`/`--mlock` were merged into `-lm/--load-mode`). Now uses `-lm none` or keeps the user's `-lm`
 - **Final benchmark always timed out**: log lines are now timestamp-prefixed, so the anchored `eval time` regex never matched. Benchmarks now read the server API `timings` object
 - **Removed `-cd 4096` draft optimization**: the flag no longer exists
-- **Sweep candidates no longer leak flags** into later tests (losing candidates' keys are explicitly reset)
+- **Sweep candidates no longer leak flags** into later tests (losing candidates' keys are restored to the user's original values)
+- **Wizard result is now saved**: the final dialog offers *Save to Models File* (default), *Apply to Editor Only* or *Discard*. Previously the result was only put in the editor and lost unless the user pressed Save
+- **Editor restored after a failed, cancelled or discarded run** instead of being left with probe values (`-ngl 1`, `-c 4096`...)
+- **Stale result from a previous run** (possibly of another model) could be offered again; the snapshot is now reset at the start of every run
+- Saved configuration keeps the user's own `-lv` verbosity instead of the wizard's probe value
 
 ### Added
 - **Build introspection** (`core/llama_cli.py`): parses `llama-server --help`/`--version`; migrates obsolete flags on load, warns about unrecognised ones, collapses duplicated aliases, and feeds a "Detected in your llama.cpp build" group to the Commands browser
