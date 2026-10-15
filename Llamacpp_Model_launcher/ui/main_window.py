@@ -21,7 +21,7 @@ from Llamacpp_Model_launcher.core.platform_utils import IS_WINDOWS, IS_MACOS, ge
 from Llamacpp_Model_launcher.core.workers import ApiRequestWorker, StabilityRequestWorker
 from Llamacpp_Model_launcher.core import llama_cli, benchmark_history
 
-from Llamacpp_Model_launcher.system_analyzer import SystemAnalyzer
+from Llamacpp_Model_launcher.system_analyzer import SystemAnalyzer, normalize_pci_bus_id
 from Llamacpp_Model_launcher.tuning_wizard import TuningWizard
 
 from .left_panel import LeftPanel
@@ -97,7 +97,11 @@ class MainWindow(QWidget):
             re.IGNORECASE | re.DOTALL
         )
         # Match new format: "CUDA0   : NVIDIA GeForce RTX 3090 (24575 MiB, ..."
-        self.cuda_device_regex = re.compile(r"(CUDA)?(\d+)\s*:\s+([^,(]+)\s*\(", re.IGNORECASE)
+        # Requires the CUDA prefix and stays on one line, so metadata lines ("kv   6: ...") can't
+        # be mistaken for devices.
+        self.cuda_device_regex = re.compile(r"(CUDA)(\d+)\s*:\s+([^,(\n]+?)\s*\(", re.IGNORECASE)
+        # "using device CUDA0 (NVIDIA GeForce RTX 5060 Ti) (0000:01:00.0) - 15172 MiB free"
+        self.cuda_pci_regex = re.compile(r"using device CUDA(\d+) \(([^)\n]*)\) \(([0-9A-Fa-f]+:[0-9A-Fa-f]+:[0-9A-Fa-f.]+)\)")
         self.metal_oom_regex = re.compile(r"ggml_metal.*error|Metal.*allocation.*fail|newBufferWithLength.*failed", re.IGNORECASE)
         self.soft_failure_regex = re.compile(r"eval time\s*=\s*0\.00\s*ms\s*/\s*1\s*tokens", re.IGNORECASE)
 
@@ -360,6 +364,15 @@ class MainWindow(QWidget):
                             self.wizard_found_gpus.append({'id': gpu_id, 'name': gpu_name})
                     except (ValueError, IndexError):
                         pass
+
+                # PCI bus of each CUDA device, needed to map identical GPUs to their NVML index
+                for match in self.cuda_pci_regex.finditer(self.output_buffer):
+                    gpu_id, gpu_name, bus = int(match.group(1)), match.group(2).strip(), match.group(3)
+                    entry = next((g for g in self.wizard_found_gpus if g['id'] == gpu_id), None)
+                    if entry is None:
+                        entry = {'id': gpu_id, 'name': gpu_name}
+                        self.wizard_found_gpus.append(entry)
+                    entry['pci_bus_id'] = normalize_pci_bus_id(bus)
 
                 if self.wizard_found_layers is not None and len(
                         self.wizard_found_gpus) > 0 and self.wizard_found_context is not None:

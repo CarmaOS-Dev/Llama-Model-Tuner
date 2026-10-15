@@ -52,6 +52,34 @@ def shutdown_pynvml():
 # --- END NEW ---
 
 
+def normalize_pci_bus_id(bus_id):
+    """'00000000:01:00.0' (NVML/nvidia-smi) and '0000:01:00.0' (llama.cpp) -> '01:00.0'."""
+    parts = (bus_id or '').strip().lower().split(':')
+    return ':'.join(parts[-2:]) if len(parts) >= 2 else ''
+
+
+def _to_float(value):
+    try:
+        return float(str(value).strip())
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def query_nvidia_smi(fields):
+    """Returns a list of {field: value} per GPU (NVML index order), or None if the query fails."""
+    try:
+        process = subprocess.run(["nvidia-smi", f"--query-gpu={','.join(fields)}", "--format=csv,noheader,nounits"],
+                                 capture_output=True, text=True, check=True, timeout=15, **get_subprocess_kwargs())
+    except (FileNotFoundError, subprocess.SubprocessError, OSError):
+        return None
+    rows = []
+    for line in process.stdout.strip().splitlines():
+        values = [v.strip() for v in line.split(',')]
+        if len(values) == len(fields):
+            rows.append(dict(zip(fields, values)))
+    return rows
+
+
 class SystemAnalyzer:
     """
     A class to probe the user's system for hardware specs and analyze a GGUF model file.
@@ -114,30 +142,52 @@ class SystemAnalyzer:
             except (AttributeError, pynvml.NVMLError):
                 compute_cap = 0.0
 
+            # PCI bus id + display flag: the only way to tell identical GPUs apart
+            try:
+                bus_id = pynvml.nvmlDeviceGetPciInfo(handle).busId
+                pci_bus_id = normalize_pci_bus_id(bus_id.decode() if isinstance(bus_id, bytes) else bus_id)
+            except (AttributeError, pynvml.NVMLError):
+                pci_bus_id = ''
+            try:
+                display_active = bool(pynvml.nvmlDeviceGetDisplayActive(handle))
+            except (AttributeError, pynvml.NVMLError):
+                display_active = False
+
             vram_details = {"total_gb": total_gb, "used_gb": used_gb, "free_gb": free_gb}
-            self.results["gpus"].append({"id": i, "name": name.strip(), "vram": vram_details, "compute_cap": compute_cap})
-            yield f"  - GPU {i}: {name.strip()} ({total_gb} GB VRAM, {free_gb} GB free)"
+            self.results["gpus"].append({"id": i, "name": name.strip(), "vram": vram_details, "compute_cap": compute_cap,
+                                         "pci_bus_id": pci_bus_id, "display_active": display_active})
+            yield f"  - GPU {i}: {name.strip()} [PCI {pci_bus_id or '?'}] ({total_gb} GB VRAM, {free_gb} GB free)"
 
     def _get_gpu_info_fallback(self):
         """Fallback method using nvidia-smi if pynvml is unavailable."""
         try:
-            command = ["nvidia-smi", "--query-gpu=name,memory.total,memory.used", "--format=csv,noheader,nounits"]
-            process = subprocess.run(command, capture_output=True, text=True, check=True,
-                                     **get_subprocess_kwargs())
-            output = process.stdout.strip().split('\n')
-            if not output or not output[0]:
+            rows = query_nvidia_smi(['name', 'memory.total', 'memory.used', 'pci.bus_id', 'display_active',
+                                     'compute_cap'])
+            if rows is None:  # older drivers do not know compute_cap
+                rows = query_nvidia_smi(['name', 'memory.total', 'memory.used', 'pci.bus_id', 'display_active'])
+            if rows is None:
+                rows = query_nvidia_smi(['name', 'memory.total', 'memory.used'])
+            if rows is None:
+                yield "> nvidia-smi not found. Could not detect NVIDIA GPUs."
+                return
+            if not rows:
                 yield "> nvidia-smi found 0 NVIDIA GPUs."
                 return
 
-            yield f"> nvidia-smi found {len(output)} NVIDIA GPU(s)."
-            for i, line in enumerate(output):
-                name, vram_total_mib, vram_used_mib = line.split(',')
-                total_gb = round(int(vram_total_mib.strip()) / 1024, 2)
-                used_gb = round(int(vram_used_mib.strip()) / 1024, 2)
+            yield f"> nvidia-smi found {len(rows)} NVIDIA GPU(s)."
+            for i, row in enumerate(rows):
+                total_gb = round(_to_float(row.get('memory.total')) / 1024, 2)
+                used_gb = round(_to_float(row.get('memory.used')) / 1024, 2)
                 free_gb = round(total_gb - used_gb, 2)
+                pci_bus_id = normalize_pci_bus_id(row.get('pci.bus_id', ''))
                 vram_details = {"total_gb": total_gb, "used_gb": used_gb, "free_gb": free_gb}
-                self.results["gpus"].append({"id": i, "name": name.strip(), "vram": vram_details})
-                yield f"  - GPU {i}: {name.strip()} ({total_gb} GB VRAM, {free_gb} GB free)"
+                self.results["gpus"].append({
+                    "id": i, "name": row.get('name', 'GPU').strip(), "vram": vram_details,
+                    "compute_cap": _to_float(row.get('compute_cap')),
+                    "pci_bus_id": pci_bus_id,
+                    "display_active": row.get('display_active', '').strip().lower() == 'enabled',
+                })
+                yield f"  - GPU {i}: {row.get('name', 'GPU').strip()} [PCI {pci_bus_id or '?'}] ({total_gb} GB VRAM, {free_gb} GB free)"
 
         except (FileNotFoundError, subprocess.CalledProcessError):
             yield "> nvidia-smi not found. Could not detect NVIDIA GPUs."
@@ -290,7 +340,13 @@ class SystemAnalyzer:
                 return None
 
         if not PYNVML_AVAILABLE:
-            return None
+            # Same NVML index order as pynvml, so wizard nvml_id mappings stay valid
+            rows = query_nvidia_smi(['memory.used', 'memory.total']) if IS_WINDOWS else None
+            if not rows:
+                return None
+            return {i: {"used_gb": round(_to_float(r['memory.used']) / 1024, 2),
+                        "total_gb": round(_to_float(r['memory.total']) / 1024, 2)}
+                    for i, r in enumerate(rows)}
 
         try:
             device_count = pynvml.nvmlDeviceGetCount()

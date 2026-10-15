@@ -13,6 +13,8 @@ All notable changes to this project will be documented in this file.
 - **Editor restored after a failed, cancelled or discarded run** instead of being left with probe values (`-ngl 1`, `-c 4096`...)
 - **Stale result from a previous run** (possibly of another model) could be offered again; the snapshot is now reset at the start of every run
 - Saved configuration keeps the user's own `-lv` verbosity instead of the wizard's probe value
+- **Primary GPU selector with identical GPUs**: GPUs were matched to llama.cpp devices by name, so two identical cards both mapped to the same GPU (the selector showed the same GPU twice and either choice gave the same id). Matching now uses the PCI bus id; the selector shows `GPU n (CUDAn)`, PCI bus, free/used VRAM, and recommends the GPU with the most free VRAM on ties
+- **Without pynvml** (nvidia-smi fallback) the analyzer now reads compute capability, PCI bus and display state, and live VRAM telemetry works (it returned nothing before, disabling the wizard's VRAM safety checks)
 - **llama-bench "Apply Best" now applies `-lm`** (and `-lzm`, `-dev`, `-ot`, `-nkvo`, `--no-host`, `--no-op-offload`), replacing any `--load-mode` alias; also applies a single tested value that differs from the model's (e.g. `-lm dio` typed in the dialog)
 
 ### Added

@@ -1596,34 +1596,42 @@ class TuningWizard:
             if not name: return ""
             return re.sub(r'[^a-zA-Z0-9]', '', name.lower().replace("nvidia", "").replace("geforce", ""))
 
-        original_gpus = self.analysis.get('gpus', []);
-        reordered_gpus = [];
+        original_gpus = self.analysis.get('gpus', [])
+        if not original_gpus: return
+        reordered_gpus = []
         unmatched_gpus = list(original_gpus)
 
-        if not original_gpus: return
-
-        original_map = {clean_name(gpu.get('name', '')): gpu for gpu in original_gpus}
-
+        # Match each llama.cpp CUDA device to exactly one NVML GPU. The PCI bus id is unique, so it
+        # is tried first; the name alone cannot tell two identical cards apart (the old name map
+        # mapped BOTH CUDA0 and CUDA1 to the same GPU object).
         for truth_gpu in sorted(ground_truth_gpus, key=lambda x: x['id']):
-            truth_name_clean = clean_name(truth_gpu.get('name', ''))
-            if truth_name_clean in original_map:
-                matched_gpu = original_map[truth_name_clean];
-                # Preserve Physical ID before overwriting with Logical ID
-                matched_gpu['nvml_id'] = matched_gpu['id']
-                matched_gpu['id'] = truth_gpu['id']
-                reordered_gpus.append(matched_gpu)
-                unmatched_gpus = [g for g in unmatched_gpus if clean_name(g.get('name', '')) != truth_name_clean]
-            else:
+            matched_gpu = None
+            truth_bus = truth_gpu.get('pci_bus_id')
+            if truth_bus:
+                matched_gpu = next((g for g in unmatched_gpus if g.get('pci_bus_id') == truth_bus), None)
+            if matched_gpu is None:
+                truth_name_clean = clean_name(truth_gpu.get('name', ''))
+                matched_gpu = next((g for g in unmatched_gpus if clean_name(g.get('name', '')) == truth_name_clean), None)
+            if matched_gpu is None:
                 yield {'action': 'log',
                        'message': f"[WARNING] Could not match ground truth GPU: {truth_gpu.get('name', 'unknown')}"}
+                continue
+            unmatched_gpus.remove(matched_gpu)
+            # Work on a copy so a failed reconciliation leaves the original list untouched.
+            # Preserve Physical (NVML) ID before overwriting with the llama.cpp (CUDA) ID
+            matched_gpu = dict(matched_gpu)
+            matched_gpu['nvml_id'] = matched_gpu['id']
+            matched_gpu['id'] = truth_gpu['id']
+            reordered_gpus.append(matched_gpu)
 
         if unmatched_gpus: reordered_gpus.extend(unmatched_gpus)
 
-        if len(reordered_gpus) == len(original_gpus):
+        if len(reordered_gpus) == len(original_gpus) and len({g['id'] for g in reordered_gpus}) == len(reordered_gpus):
             self.analysis['gpus'] = reordered_gpus
-            log_msg = "> Successfully re-ordered GPU list to match llama.cpp:\n";
+            log_msg = "> Successfully re-ordered GPU list to match llama.cpp:\n"
             for gpu in self.analysis['gpus']:
-                log_msg += f"  - Device {gpu['id']}: {gpu.get('name', 'Unknown')}\n"
+                log_msg += (f"  - Device {gpu['id']} (CUDA{gpu['id']}): {gpu.get('name', 'Unknown')}"
+                            f" [PCI {gpu.get('pci_bus_id') or '?'}, NVML #{gpu.get('nvml_id', gpu['id'])}]\n")
             yield {'action': 'log', 'message': log_msg.strip()}
         else:
             yield {'action': 'log', 'message': "[ERROR] GPU list re-ordering failed. Tensor split may be incorrect."}

@@ -375,25 +375,48 @@ class SummaryPanel(QWidget):
         gpus = data.get("gpus", [])
         primary_gpu = None
         if gpus:
+            # deleteLater() is deferred: drop old buttons from the group now so checkedButton()
+            # can never return a radio from a previous run
+            for old_button in self.gpu_button_group.buttons():
+                self.gpu_button_group.removeButton(old_button)
             while self.gpu_selection_layout.count():
                 child = self.gpu_selection_layout.takeAt(0)
                 if child.widget():
                     child.widget().deleteLater()
 
-            # Sort by Compute Capability (desc), then VRAM (desc)
-            recommended_gpu_id = sorted(gpus, key=lambda g: (g.get('compute_cap', 0), g.get('vram', {}).get('total_gb', 0)), reverse=True)[0]['id']
+            # Sort by Compute Capability, then total VRAM, then FREE VRAM (desc). The free-VRAM
+            # tie-break matters with identical cards: the one not driving the desktop has more room.
+            recommended_gpu_id = sorted(gpus, key=lambda g: (g.get('compute_cap', 0), g.get('vram', {}).get('total_gb', 0),
+                                                             g.get('vram', {}).get('free_gb', 0)), reverse=True)[0]['id']
+            names = [g.get('name', '') for g in gpus]
 
-            for i, gpu in enumerate(gpus):
+            for gpu in sorted(gpus, key=lambda g: g['id']):
                 if gpu['id'] == recommended_gpu_id:
                     primary_gpu = gpu
                 vram = gpu.get('vram', {})
                 cc = gpu.get('compute_cap', 0.0)
-                cc_str = f"[CC {cc}]" if cc > 0 else ""
-                vram_str = f"({vram.get('used_gb', 0.0):.1f}/{vram.get('total_gb', 0.0):.1f} GB VRAM)"
-                add_row(self.system_summary_layout, f"GPU {gpu['id']}", f"{gpu['name']} {cc_str} {vram_str}")
+                cc_str = f" · CC {cc:g}" if cc > 0 else ""
+                pci_str = f" · PCI {gpu['pci_bus_id']}" if gpu.get('pci_bus_id') else ""
+                display_str = " · display" if gpu.get('display_active') else ""
+                vram_str = (f"{vram.get('free_gb', 0.0):.1f} GB free / {vram.get('total_gb', 0.0):.1f} GB "
+                            f"({vram.get('used_gb', 0.0):.1f} GB in use)")
+                # "GPU n" is the llama.cpp index used by -mg / -ts / --device CUDAn
+                device_label = f"GPU {gpu['id']} (CUDA{gpu['id']})"
+                add_row(self.system_summary_layout, device_label,
+                        f"{gpu['name']}{cc_str}{pci_str}{display_str} — {vram_str}")
                 is_recommended = gpu['id'] == recommended_gpu_id
-                radio_text = f"{gpu['name']} {vram_str}" + (" (Recommended)" if is_recommended else "")
+                same_name = names.count(gpu.get('name', '')) > 1
+                radio_text = f"{device_label} — {gpu['name']}"
+                if same_name and pci_str:
+                    radio_text += pci_str
+                radio_text += f" — {vram_str}" + (" (Recommended)" if is_recommended else "")
                 radio_button = QRadioButton(radio_text)
+                radio_button.setToolTip(
+                    f"llama.cpp device CUDA{gpu['id']} — use -mg {gpu['id']} / --device CUDA{gpu['id']}.\n"
+                    f"PCI bus: {gpu.get('pci_bus_id') or 'unknown'}"
+                    + (f" · NVML index {gpu['nvml_id']}" if 'nvml_id' in gpu else "")
+                    + ("\nA display is active on this GPU (the desktop uses part of its VRAM)."
+                       if gpu.get('display_active') else ""))
                 radio_button.setProperty("gpu_id", gpu['id'])
                 radio_button.setStyleSheet(WIDGET_STYLESHEET)
                 if is_recommended:
