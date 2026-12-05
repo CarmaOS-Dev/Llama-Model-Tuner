@@ -2,6 +2,37 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.57] - 2026-10-19
+
+Sync with llama.cpp **b11723** (0.7.0-dev). Reference: [`docs/llama.cpp-b11723.md`](docs/llama.cpp-b11723.md).
+
+### Fixed
+- **Wrong server port**: llama-server's default port changed from 8080 to **9931** (llama.cpp v0.7.0). Without `--port`, Auto-Open Web UI and all Tuning Wizard benchmarks targeted 8080. The default is now read from the build's `--help` (`llama_cli.default_port`, 8080 for older builds), and the real address from the `listening on http://…` log line
+- **Resource Guard RAM detection**: host model buffers are logged as `CPU_Mapped` / `CPU_REPACK`; `buffer_cpu_regex` now matches them
+- `--no-webui` is a deprecated alias: the launcher appends `--no-ui` when supported, and migrates `--webui`/`--no-webui` in saved commands
+- KV memory-table fallback divided by 4 slots; the probe runs with `-np 1`
+- `--host` with several comma-separated addresses (llama.cpp v0.5.0) is handled when building the Web UI URL
+- **Tune Model saved probe values**: Phase 1/2 probe settings (`-c 4096`, `-np 1`, `-ctk/-ctv f16`, `--no-warmup`) leaked into the saved configuration when the matching optimization was unchecked. The user's own values are now restored before Phase 3 (`TuningWizard._probe_value_resets`)
+- **Tune Model without "Maximize Context" saved `-c 4096`** instead of the user's context. The user's `-c` is now kept; CPU-offload strategies (which test at 4096) grow back to it, and Phase 4.6 uses the real value
+- The *Disable Server Warmup* optimization also removes a user's `--warmup`, so the two switches are not saved together
+- **Endless context search**: after the binary-search refinement, Phase 4 resumed doubling forever when VRAM telemetry was missing (macOS, no NVML/nvidia-smi) or a larger context failed for a non-VRAM reason. It now stops without telemetry, and resumes at most `MAX_REFINEMENT_RESUMES` (2) times
+- **Tune Model "Min VRAM" was not kept on each GPU** with several GPUs: a load was accepted as soon as it did not OOM, the Phase 4 stop check added up the surplus of all GPUs against a hard-coded 600 MB, and Phase 4.6 fixed only the worst GPU and sized the context cut with the KV cost of all GPUs (on two GPUs it freed about half of what was needed). The floor now applies to **each** GPU: a load that leaves any GPU under it is rebalanced through `-ts` like an OOM, every check uses the user's value, and the Phase 4.6 cut divides each GPU's deficit by its `-ts` share
+- **Tune Model with `--device` in a custom order** (e.g. `--device CUDA1,CUDA0`): llama.cpp indexes `-ts` and `-mg` by the position in the `--device` list, but the wizard used the CUDA id as the position. The initial split gave the larger share to the wrong GPU, `-mg` pointed at the other GPU, and OOM / VRAM-floor rebalancing moved load *onto* the GPU that was already full. The wizard now maps CUDA ids to `--device` positions (`_device_order`, `_ts_pos`) everywhere it reads or writes `-ts`/`-mg`
+- **Commands with a quoted model path (spaces in the path) lost every flag after it** on parse: the closing quote stayed in the suffix and swallowed the following flags. This affected loading `models.txt` and saving the Tune Model result
+
+### Added
+- **`core/fit_params.py`**: wrapper for `llama-fit-params` (fitted `-c/-ngl/-ts`, `-fitp` memory estimates, KV cost from two context sizes)
+- **Wizard Phase 2 via llama-fit-params**: KV cost per token + fixed state in ~1 s without launching the server (falls back to the server probe); llama.cpp's fit suggestion and KV cost shown in the summary
+- **Phase 6 "MoE expert cache" dimension**: `--moe-cache-mib` 512/1024/2048/4096 for MoE models with CPU experts; stops at the first OOM
+- **Benchmark dialog**: `-lzm`, `-nkvo`, `--no-host`, `-nopo`, `--repack` fields; `repack` result applied as `-nr`
+- **`docs/llama.cpp-b11723.md`**: release history b10903→b11723, breaking changes, full parameter reference, verified log formats, API notes and the procedure for the next sync
+
+### Changed
+- `parameters_db.py` synced with build 11723: `--moe-cache-mib`, `--spec-draft-n-ubatch`, `--spec-draft-sampling`, `--spec-ngram-map-k*`, `--spec-ngram-map-k4v*`, `--spec-synth-len/-rates`, new "Draft CPU Affinity" group, `--cors-methods`, `--cors-headers`, `--no-cors-credentials`; port default 9931; "No Web UI" uses `--no-ui`; `-cram` description
+- Help documentation updated (port, fit-params probe, MoE cache sweep, alias migration)
+
+> 🤖 All changes implemented by Claude Code (Claude Opus 5.5)
+
 ## [0.56] - 2026-10-14
 
 ### Fixed

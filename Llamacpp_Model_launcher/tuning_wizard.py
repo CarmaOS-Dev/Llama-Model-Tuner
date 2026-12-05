@@ -8,6 +8,7 @@ import math
 from Llamacpp_Model_launcher.parameters_db import BENCHMARK_PROMPT
 from Llamacpp_Model_launcher.core.platform_utils import IS_MACOS
 from Llamacpp_Model_launcher.core.gguf_reader import get_model_features
+from Llamacpp_Model_launcher.core import fit_params, llama_cli
 
 try:
     import psutil
@@ -26,19 +27,32 @@ class TuningWizard:
     BENCHMARK_MAX_TOKENS = 256
     # A sweep candidate must beat the current best by this factor to be adopted (filters run-to-run noise).
     SWEEP_MIN_GAIN = 1.02
+    # Phase 4: times the context search may resume doubling after a binary-search refinement
+    MAX_REFINEMENT_RESUMES = 2
+    MOE_CACHE_DIMENSION = 'MoE expert cache'
+    MOE_CACHE_CANDIDATES_MIB = (512, 1024, 2048, 4096)
+    # Dimensions whose candidates use more memory one after another: stop at the first OOM.
+    _ASCENDING_MEMORY_DIMENSIONS = {MOE_CACHE_DIMENSION}
 
-    def __init__(self, analysis_results, initial_params, host='127.0.0.1', port='8080'):
+    def __init__(self, analysis_results, initial_params, host='127.0.0.1', port=None, llamacpp_dir=None):
         self.analysis = analysis_results
         self.initial_params = initial_params
         self.ensure_safe_overhead = True  # Default to True until user chooses
+        # Free VRAM (MiB) to keep on EACH GPU / free RAM (MiB). Replaced by the user's values.
+        self.vram_floor_mb = 600
+        self.ram_floor_mb = 1024
+        # Enforced on every load test once the user confirms the safety settings (not during probes)
+        self._enforce_vram_floor = False
         self.best_config = {'params': {}, 'tps': 0.0}
         self.primary_gpu_id = 0  # Will be updated by user choice
         self.base_params = {}  # Will be built dynamically
-        # Server address to benchmark against. Must reflect the model's actual
-        # --host/--port (they default to 127.0.0.1:8080 but are user-configurable),
-        # otherwise benchmark requests silently target the wrong server.
+        # Server address to benchmark against. Must reflect the model's actual --host/--port,
+        # otherwise benchmark requests silently target the wrong server. The caller resolves the
+        # build's default port (9931 since llama.cpp v0.7.0, 8080 before); 8080 is only a last resort.
         self.host = host or '127.0.0.1'
         self.port = port or '8080'
+        # Used to run llama-fit-params (fast, metadata-only memory estimates)
+        self.llamacpp_dir = llamacpp_dir
 
     def _calculate_dynamic_timeout(self, test_type='benchmark'):
         """Calculates a dynamic timeout in milliseconds based on model size."""
@@ -80,13 +94,32 @@ class TuningWizard:
             result = yield {'action': 'test_ngl_value', 'timeout_ms': timeout_ms}
 
             if result['success']:
-                # Capture VRAM telemetry for prediction logic
-                if 'last_loaded_vram' in result and result['last_loaded_vram']:
-                    self.last_successful_vram_info = result['last_loaded_vram']
-                return {'success': True, 'params': current_params, 'reason': 'success', 'error_details': None}
+                vram_info = result.get('last_loaded_vram')
+                # The free-VRAM floor applies to EACH GPU holding part of the model. A load that
+                # leaves one GPU under it is treated like an OOM on that GPU, so the -ts balancing
+                # below moves load to a GPU that still has room above its own floor.
+                deficits = {}
+                if self._enforce_vram_floor and vram_info:
+                    split_gpus = self._ts_gpu_ids(current_params)
+                    if split_gpus:
+                        deficits = self._vram_floor_deficits(vram_info, split_gpus)
+                if not deficits:
+                    # Capture VRAM telemetry for prediction logic
+                    if vram_info:
+                        self.last_successful_vram_info = vram_info
+                    return {'success': True, 'params': current_params, 'reason': 'success', 'error_details': None}
 
-            # 2. Analyze Failure
-            error_details = result.get('error_details') or {}
+                failing_gpu = max(deficits, key=deficits.get)
+                free_desc = ' | '.join(f"GPU {gid}: {free:.0f} MiB free"
+                                       for gid, free in sorted(self._gpu_free_mib(vram_info).items()))
+                yield {'action': 'log',
+                       'message': f"  > Loaded, but GPU {failing_gpu} is {deficits[failing_gpu]:.0f} MiB under the "
+                                  f"{self._vram_floor_mib():.0f} MiB per-GPU VRAM floor ({free_desc})."}
+                error_details = {'type': 'vram_floor', 'device_id': failing_gpu,
+                                 'size_mib': deficits[failing_gpu]}
+            else:
+                # 2. Analyze Failure
+                error_details = result.get('error_details') or {}
 
             if error_details.get('type') == 'resource_guard':
                 return {'success': False, 'params': current_params, 'reason': 'resource_guard',
@@ -94,6 +127,12 @@ class TuningWizard:
 
             failing_device = error_details.get('device_id', -1)
             if failing_device == -1 or '-ts' not in current_params:
+                return {'success': False, 'params': current_params, 'reason': 'oom_unbalanceable',
+                        'error_details': error_details}
+            # OOM messages and telemetry name the CUDA device; -ts is indexed by its position in
+            # --device (e.g. '--device CUDA1,CUDA0' puts CUDA1 at position 0).
+            failing_idx = self._ts_pos(failing_device)
+            if failing_idx < 0:
                 return {'success': False, 'params': current_params, 'reason': 'oom_unbalanceable',
                         'error_details': error_details}
 
@@ -104,7 +143,10 @@ class TuningWizard:
                     return {'success': False, 'params': current_params, 'reason': 'oom_single_gpu_ts',
                             'error_details': error_details}
 
-                primary_idx = self.primary_gpu_id
+                primary_idx = self._ts_pos(self.primary_gpu_id)
+                if not 0 <= primary_idx < len(ts_vals) or failing_idx >= len(ts_vals):
+                    return {'success': False, 'params': current_params, 'reason': 'oom_unbalanceable',
+                            'error_details': error_details}
                 sec_idx = next((i for i in range(len(ts_vals)) if i != primary_idx), -1)
                 if sec_idx == -1:
                     return {'success': False, 'params': current_params, 'reason': 'oom_no_secondary',
@@ -119,17 +161,22 @@ class TuningWizard:
                 else:
                     ts_step = 0.02
                 min_split = 0.005
+                # A missed VRAM floor has a known size: move enough of the model in one step
+                if error_details.get('type') == 'vram_floor' and error_details.get('size_mib'):
+                    model_mib = self.analysis.get('model_size_gb', 0) * 1024
+                    if model_mib > 0:
+                        ts_step = min(0.15, max(ts_step, (error_details['size_mib'] + 128) / model_mib))
 
                 # Step 1: Diagnostic logging — log -ts values and OOM device every attempt
-                yield {'action': 'log', 'message': f"  > [TS diag] Attempt {attempt+1}: -ts={current_params['-ts']}, OOM device={failing_device}", }
+                yield {'action': 'log', 'message': f"  > [TS diag] Attempt {attempt+1}: -ts={current_params['-ts']}, OOM device=CUDA{failing_device} (-ts position {failing_idx})", }
 
                 adjusted = False
 
                 # Check for Saturation (Ping-Pong)
                 is_ping_pong = False
-                if failing_device == primary_idx and last_failing_device != -1 and last_failing_device != primary_idx:
+                if failing_idx == primary_idx and last_failing_device != -1 and last_failing_device != primary_idx:
                     is_ping_pong = True
-                elif failing_device != primary_idx and last_failing_device == primary_idx:
+                elif failing_idx != primary_idx and last_failing_device == primary_idx:
                     is_ping_pong = True
 
                 if is_ping_pong:
@@ -144,7 +191,7 @@ class TuningWizard:
                                    'message': f"  > Ping-pong detected (round {ping_pong_count}). Trying midpoint: {','.join([f'{x:.3f}' for x in mid_ts_vals])}",}
                             ts_vals = mid_ts_vals
                             current_params['-ts'] = ",".join([f"{x:.3f}" for x in ts_vals])
-                            last_failing_device = failing_device
+                            last_failing_device = failing_idx
                             last_ts_vals = None  # Reset so next ping-pong compares against this midpoint
                             continue
                         else:
@@ -164,10 +211,10 @@ class TuningWizard:
 
                 # Save state before modification
                 last_ts_vals = list(ts_vals)
-                last_failing_device = failing_device
+                last_failing_device = failing_idx  # -ts position
 
                 # Apply Standard Adjustment
-                if failing_device == primary_idx:
+                if failing_idx == primary_idx:
                     if ts_vals[primary_idx] > min_split:
                         diff = min(ts_step, ts_vals[primary_idx] - min_split)
                         ts_vals[primary_idx] -= diff
@@ -175,13 +222,14 @@ class TuningWizard:
                         adjusted = True
                         yield {'action': 'log', 'message': f"  > Primary OOM. Shifting {diff:.3f} load to Secondary."}
                 else:
-                    if ts_vals[failing_device] > min_split:
-                        diff = min(ts_step, ts_vals[failing_device] - min_split)
-                        ts_vals[failing_device] -= diff
+                    if ts_vals[failing_idx] > min_split:
+                        diff = min(ts_step, ts_vals[failing_idx] - min_split)
+                        ts_vals[failing_idx] -= diff
                         ts_vals[primary_idx] += diff
                         adjusted = True
                         yield {'action': 'log',
-                               'message': f"  > Device {failing_device} OOM. Shifting {diff:.3f} load to Primary."}
+                               'message': f"  > Device CUDA{failing_device} OOM. Shifting {diff:.3f} load to Primary "
+                                          f"(CUDA{self.primary_gpu_id})."}
 
                 if adjusted:
                     current_params['-ts'] = ",".join([f"{x:.3f}" for x in ts_vals])
@@ -219,13 +267,14 @@ class TuningWizard:
             {'id': 'kv_cache_q8', 'label': 'Enable 8-bit KV Cache (-ctk/-ctv q8_0)', 'checked': True,
              'params': {'-ctk': 'q8_0', '-ctv': 'q8_0'}},
             {'id': 'no_warmup', 'label': 'Disable Server Warmup (--no-warmup)', 'checked': True,
-             'params': {'--no-warmup': None}},
+             'params': {'--no-warmup': None, '--warmup': 'REMOVE'}},
         ]
 
         # --- GGUF metadata (instant, no server launch) ---
         model_path_raw = self.initial_params.get('-m', self.initial_params.get('--model', ''))
         features = get_model_features(model_path_raw) if model_path_raw else None
         self.analysis['model_has_mtp'] = bool(features and features.has_mtp)
+        self.analysis['model_is_moe'] = bool(features and features.is_moe)
         if features and features.is_valid:
             yield {'action': 'log', 'message': f"> GGUF: architecture '{features.architecture}', "
                                                f"{features.block_count} blocks, "
@@ -304,13 +353,31 @@ class TuningWizard:
 
         # --- PROBE LOGIC (Moved before UI) ---
         yield {'action': 'log', 'message': "\n[PHASE 2] Probing KV Cache Cost..."}
-        probe_ngl = self._calculate_safe_probe_ngl()
-        # Force f16 to get a clean baseline for the dynamic UI logic. -np 1 keeps the KV
-        # layout deterministic now that llama-server defaults to an automatic slot count.
-        params_probe = {'-ngl': probe_ngl, '-c': '4096', '-ctk': 'f16', '-ctv': 'f16', '-lv': '4', '-np': '1'}
-        yield {'action': 'update_params', 'params': params_probe}
-        timeout = self._calculate_dynamic_timeout('probe')
-        yield {'action': 'probe_kv_stats', 'timeout_ms': timeout}
+        # Fast path: llama-fit-params computes the allocation from the GGUF metadata in ~1-3 s,
+        # instead of loading the whole model into a server.
+        fit_kv = None
+        if fit_params.find_executable(self.llamacpp_dir):
+            fit_kv = fit_params.estimate_kv_cost(self.llamacpp_dir, self.initial_params)
+            suggestion = fit_params.fit_suggestion(
+                self.llamacpp_dir, self.initial_params,
+                self.initial_params.get('-ctk', self.initial_params.get('--cache-type-k')),
+                self.initial_params.get('-ctv', self.initial_params.get('--cache-type-v')))
+            if suggestion:
+                self.analysis['fit_suggestion'] = suggestion
+                yield {'action': 'log', 'message': "> llama.cpp fit suggestion: " +
+                       ' '.join(f"{k} {v}" if v is not None else k for k, v in suggestion.items())}
+        if fit_kv:
+            self.analysis['kv_mb_per_token'], self.analysis['kv_fixed_mib'] = fit_kv
+            yield {'action': 'log', 'message': f"> KV cost via llama-fit-params: {fit_kv[0]:.4f} MB/token "
+                                               f"(+{fit_kv[1]:.0f} MiB fixed state)."}
+        else:
+            probe_ngl = self._calculate_safe_probe_ngl()
+            # Force f16 to get a clean baseline for the dynamic UI logic. -np 1 keeps the KV
+            # layout deterministic now that llama-server defaults to an automatic slot count.
+            params_probe = {'-ngl': probe_ngl, '-c': '4096', '-ctk': 'f16', '-ctv': 'f16', '-lv': '4', '-np': '1'}
+            yield {'action': 'update_params', 'params': params_probe}
+            timeout = self._calculate_dynamic_timeout('probe')
+            yield {'action': 'probe_kv_stats', 'timeout_ms': timeout}
 
         kv_mb_per_token = self.analysis.get('kv_mb_per_token', 0.0)
         if kv_mb_per_token > 0:
@@ -328,7 +395,12 @@ class TuningWizard:
         # Update safe overhead values from user input (in MB)
         self.vram_floor_mb = user_choices.get('vram_floor_mb', 600)
         self.ram_floor_mb = user_choices.get('ram_floor_mb', 1024)
-        yield {'action': 'log', 'message': f"> Safe overhead: VRAM >= {self.vram_floor_mb}MB, RAM >= {self.ram_floor_mb}MB"}
+        self._enforce_vram_floor = self.ensure_safe_overhead and self._vram_floor_mib() > 0
+        if self.ensure_safe_overhead:
+            yield {'action': 'log', 'message': f"> Safe overhead: VRAM >= {self.vram_floor_mb}MB free on EACH GPU, "
+                                               f"RAM >= {self.ram_floor_mb}MB"}
+        else:
+            yield {'action': 'log', 'message': "> Safe overhead disabled: no free VRAM/RAM floor enforced."}
 
         self.base_params = user_choices.get('selected_optimizations', {})
         yield {'action': 'log',
@@ -339,7 +411,8 @@ class TuningWizard:
 
         is_multi_gpu = len(self.analysis.get('gpus', [])) > 1
         if is_multi_gpu:
-            self.base_params['-mg'] = str(self.primary_gpu_id)
+            # -mg is a position in the --device list, not a CUDA id
+            self.base_params['-mg'] = str(max(0, self._ts_pos(self.primary_gpu_id)))
 
         is_dense_model = self.analysis.get('model_architecture') != 'Mixture of Experts (MoE)'
         if is_multi_gpu and is_dense_model and has_draft_model and not IS_MACOS:
@@ -349,6 +422,11 @@ class TuningWizard:
 
         if 'gpt-oss' in model_path:
             self.base_params['--chat-template-kwargs'] = '{"reasoning_effort": "medium"}'
+
+        # Phases 1-2 wrote probe values into the editor (-c 4096, -np 1, f16 KV, --no-warmup, -lv 4).
+        # Put the user's own values back for everything the selected optimizations do not set,
+        # otherwise unchosen probe values end up in the saved configuration.
+        yield {'action': 'update_params', 'params': self._probe_value_resets(user_choices.get('maximize_context'))}
 
         # --- SAFETY CLAMPING & RESOLUTION (Internal Global Ceiling Check) ---
         user_target_context = user_choices.get('target_context', -1)
@@ -433,6 +511,16 @@ class TuningWizard:
                 yield {'action': 'log', 'message': "\n[PHASE 4] Maximizing Context Size (Adaptive Search)..."}
                 best_context_params = yield from self._tune_context_size_adaptive(final_params, strategy, user_target)
                 final_params = best_context_params
+        else:
+            # Keep the user's own context size. Single/multi-GPU offload was already tested with it
+            # (the editor holds it); strategies that test at -c 4096 (CPU offload) grow back to it.
+            user_ctx = self._user_context_size()
+            tested_ctx = int(final_params.get('-c', user_ctx or 4096))
+            if user_ctx and tested_ctx < user_ctx:
+                yield {'action': 'log', 'message': f"\n[PHASE 4] Restoring your context size ({user_ctx})..."}
+                final_params = yield from self._tune_context_size_adaptive(final_params, strategy, user_ctx)
+            else:
+                final_params['-c'] = str(tested_ctx)
 
         # --- PHASE 4.6: SAFE RESOURCE OVERHEAD (Precision Surgery) ---
         if user_choices.get('ensure_safe_overhead', True):
@@ -447,9 +535,8 @@ class TuningWizard:
             live_stats = yield {'action': 'measure_live_resources', 'timeout_ms': probe_timeout}
 
             if live_stats.get('success'):
-                # Define Safety Floors (User requirements)
-                # Use user-configured values (convert MB to GB)
-                vram_floor_gb = self.vram_floor_mb / 1024.0
+                # Safety floors (user requirements). The VRAM floor applies to EACH GPU, not to their sum.
+                vram_floor_mib = self._vram_floor_mib()
                 ram_floor_gb = self.ram_floor_mb / 1024.0
 
                 kv_cost = self.analysis.get('kv_mb_per_token', 0.0)
@@ -461,131 +548,111 @@ class TuningWizard:
 
                 vram_info = live_stats.get('vram', {}) or {}
                 ram_free = live_stats.get('ram_free_gb', 0.0)
+                free_by_gpu = self._gpu_free_mib(vram_info)
 
+                # deficit_mb = KV cache memory to release in total. Each GPU only holds its -ts share
+                # of the KV cache, so clearing D MiB on one GPU means releasing D / share overall.
                 deficit_mb = 0.0
                 resource_name = ""
                 adjustment_made = False
 
+                if free_by_gpu:
+                    yield {'action': 'log', 'message': "> Live VRAM: " + ' | '.join(
+                        f"GPU {gid}: {free:.0f} MiB free" for gid, free in sorted(free_by_gpu.items()))
+                        + f" (floor: {vram_floor_mib:.0f} MiB per GPU)"}
+
                 # --- STRATEGY-AWARE CHECK ---
                 if strategy == 'single_gpu':
-                    # Fix: Use the NVML ID mapping to find the correct Physical GPU
-                    target_gpu = next((g for g in self.analysis.get('gpus', []) if g['id'] == primary_id), None)
-                    # Use preserved nvml_id if available, otherwise fallback to id
-                    lookup_id = target_gpu.get('nvml_id', primary_id) if target_gpu else primary_id
-
-                    if lookup_id in vram_info:
-                        free_gb = vram_info[lookup_id]['total_gb'] - vram_info[lookup_id]['used_gb']
-                        if free_gb < vram_floor_gb:
-                            deficit_mb = (vram_floor_gb - free_gb) * 1024
-                            resource_name = f"GPU {primary_id} (Physical {lookup_id}) VRAM"
+                    deficits = self._vram_floor_deficits(vram_info, {primary_id})
+                    if deficits:
+                        deficit_mb = deficits[primary_id]
+                        resource_name = f"GPU {primary_id} (Physical {self._physical_gpu_id(primary_id)}) VRAM"
 
                 elif strategy == 'multi_vram':
-                    # Check ALL GPUs - find the worst deficit
-                    deficit_physical_id = -1
+                    deficits = self._vram_floor_deficits(vram_info, self._ts_gpu_ids(final_params))
 
-                    for gid, info in vram_info.items():
-                        free_gb = info['total_gb'] - info['used_gb']
-                        if free_gb < vram_floor_gb:
-                            local_deficit = (vram_floor_gb - free_gb) * 1024
-                            if local_deficit > deficit_mb:
-                                deficit_mb = local_deficit
-                                resource_name = f"GPU {gid} (Physical) VRAM"
-                                deficit_physical_id = gid
-
-                    # Try Rebalancing if we have a deficit
-                    if deficit_mb > 0:
-                        yield {'action': 'log', 'message': f"> Safety Check: Found VRAM deficit of {deficit_mb:.1f} MB on GPU {deficit_physical_id}. Attempting Rebalance..."}
+                    # Try rebalancing -ts toward GPUs that still have VRAM above their own floor
+                    if deficits:
+                        yield {'action': 'log', 'message': "> Safety Check: VRAM below the floor on " + ', '.join(
+                            f"GPU {gid} ({d:.0f} MB short)" for gid, d in sorted(deficits.items()))
+                            + ". Attempting Rebalance..."}
                         model_size_mb = self.analysis.get('model_size_gb', 0) * 1024
-                        ts_str = final_params.get('-ts', '')
+                        try:
+                            splits = [float(x) for x in str(final_params.get('-ts', '')).split(',')]
+                        except ValueError:
+                            splits = []
 
-                        def get_logical_id(phys_id):
-                            for g in self.analysis.get('gpus', []):
-                                if g.get('nvml_id') == phys_id: return g.get('id')
-                            return phys_id 
+                        if model_size_mb > 0 and len(splits) >= 2:
+                            # -ts is indexed by --device position, not by CUDA id
+                            pos = {gid: self._ts_pos(gid) for gid in free_by_gpu}
+                            surplus = {gid: free - vram_floor_mib for gid, free in free_by_gpu.items()
+                                       if gid not in deficits and free > vram_floor_mib
+                                       and 0 <= pos[gid] < len(splits)}
+                            for gid in sorted(deficits, key=deficits.get, reverse=True):
+                                if not 0 <= pos.get(gid, -1) < len(splits):
+                                    continue
+                                shift_mb = deficits[gid] + 50.0  # Deficit + Buffer
+                                receiver = next((r for r, s in sorted(surplus.items(), key=lambda kv: -kv[1])
+                                                 if s > shift_mb + 50), None)
+                                if receiver is None:
+                                    continue
+                                actual_shift = min(shift_mb / model_size_mb, splits[pos[gid]])
+                                splits[pos[gid]] -= actual_shift
+                                splits[pos[receiver]] += actual_shift
+                                surplus[receiver] -= shift_mb
+                                del deficits[gid]
+                                adjustment_made = True
+                                yield {'action': 'log', 'message': f"> Safety Balance: Shifting {actual_shift*100:.1f}% "
+                                                                   f"load from GPU {gid} to GPU {receiver}."}
+                            if adjustment_made:
+                                final_params['-ts'] = ",".join([f"{x:.3f}" for x in splits])
 
-                        deficit_logical_id = get_logical_id(deficit_physical_id)
-
-                        if model_size_mb > 0 and ts_str:
-                            try:
-                                splits = [float(x) for x in ts_str.split(',')]
-                                if deficit_logical_id < len(splits):
-                                    shift_mb = deficit_mb + 50.0 # Deficit + Buffer
-                                    shift_pct = shift_mb / model_size_mb
-
-                                    receiver_logical_id = -1
-
-                                    # Find Receiver with Surplus
-                                    for gid, info in vram_info.items():
-                                        if gid == deficit_physical_id: continue
-
-                                        free_gb = info['total_gb'] - info['used_gb']
-                                        surplus_mb = (free_gb - vram_floor_gb) * 1024
-
-                                        if surplus_mb > (shift_mb + 50): 
-                                            log_id = get_logical_id(gid)
-                                            if log_id < len(splits):
-                                                receiver_logical_id = log_id
-                                                break
-
-                                    if receiver_logical_id != -1:
-                                        actual_shift = min(shift_pct, splits[deficit_logical_id])
-                                        splits[deficit_logical_id] -= actual_shift
-                                        splits[receiver_logical_id] += actual_shift
-
-                                        new_ts = ",".join([f"{x:.3f}" for x in splits])
-                                        final_params['-ts'] = new_ts
-
-                                        yield {'action': 'log', 'message': f"> Safety Balance: Shifting {actual_shift*100:.1f}% load from GPU {deficit_logical_id} to GPU {receiver_logical_id}."}
-                                        adjustment_made = True
-                                        deficit_mb = 0.0 # Clear deficit
-                                    else:
-                                        yield {'action': 'log', 'message': "> Rebalance failed: No other GPU has enough surplus VRAM."}
-                            except Exception as e:
-                                yield {'action': 'log', 'message': f"> Rebalance error: {e}"}
+                        if deficits:
+                            yield {'action': 'log', 'message': "> Rebalance not possible: no other GPU has enough "
+                                                               "VRAM above its floor. Reducing context instead."}
+                            deficit_mb, worst_gpu = self._total_release_for_deficits(deficits, final_params)
+                            if worst_gpu is not None:
+                                resource_name = f"GPU {worst_gpu} VRAM"
 
                 elif strategy == 'multi_cpu':
-                    vram_danger = False
-                    # Check ALL GPUs for VRAM deficit
-                    for gid, info in vram_info.items():
-                        free_gb = info['total_gb'] - info['used_gb']
-                        if free_gb < vram_floor_gb:
-                            local_deficit = (vram_floor_gb - free_gb) * 1024
-                            if local_deficit > deficit_mb:
-                                deficit_mb = local_deficit
-                                resource_name = f"GPU {gid} VRAM"
-                                vram_danger = True
+                    deficits = self._vram_floor_deficits(vram_info, self._ts_gpu_ids(final_params))
+                    release_mib, worst_gpu = self._total_release_for_deficits(deficits, final_params)
 
                     # Smart Overflow: Check if we can shift to RAM instead of cutting context
-                    # If VRAM is low but RAM is fine (above configured floor), shift 1 layer/expert.
-                    if vram_danger and ram_free > ram_floor_gb:
+                    # If VRAM is low but RAM is fine (above configured floor), move enough layers/experts.
+                    if deficits and ram_free > ram_floor_gb:
+                        model_size_mib = self.analysis.get('model_size_gb', 0) * 1024
+                        avg_layer_mib = model_size_mib / max(1, self.analysis.get('model_layers', 1))
+                        layers_to_move = max(1, math.ceil(release_mib / avg_layer_mib)) if avg_layer_mib > 0 else 1
                         if '-ncmoe' in final_params:
                             cur = int(final_params['-ncmoe'])
-                            final_params['-ncmoe'] = str(cur + 1)
-                            yield {'action': 'log', 'message': f"> Safety Balance: Increasing -ncmoe to {cur + 1} to relieve VRAM (RAM is available)."}
+                            final_params['-ncmoe'] = str(cur + layers_to_move)
+                            yield {'action': 'log', 'message': f"> Safety Balance: Increasing -ncmoe to {cur + layers_to_move} to relieve GPU {worst_gpu} VRAM (RAM is available)."}
                             adjustment_made = True
                         elif '-ngl' in final_params:
                             cur = int(final_params['-ngl'])
                             if cur > 0:
-                                final_params['-ngl'] = str(cur - 1)
-                                yield {'action': 'log', 'message': f"> Safety Balance: Reducing -ngl to {cur - 1} to relieve VRAM (RAM is available)."}
+                                new_ngl = max(0, cur - layers_to_move)
+                                final_params['-ngl'] = str(new_ngl)
+                                yield {'action': 'log', 'message': f"> Safety Balance: Reducing -ngl to {new_ngl} to relieve GPU {worst_gpu} VRAM (RAM is available)."}
                                 adjustment_made = True
 
                         if adjustment_made:
-                            deficit_mb = 0.0 # Prevent context cut
                             self.best_config['params'] = final_params
 
-                    # If we didn't shift, check RAM danger
-                    if not adjustment_made:
-                        if deficit_mb == 0 and ram_free < ram_floor_gb:
-                            deficit_mb = (ram_floor_gb - ram_free) * 1024
-                            resource_name = "System RAM"
+                    if deficits and not adjustment_made:
+                        deficit_mb = release_mib
+                        resource_name = f"GPU {worst_gpu} VRAM"
 
-                
+                    # If VRAM is fine, check RAM danger
+                    if not adjustment_made and deficit_mb == 0 and ram_free < ram_floor_gb:
+                        deficit_mb = (ram_floor_gb - ram_free) * 1024
+                        resource_name = "System RAM"
 
-# --- APPLY PRECISION CUT (If needed) ---
+                # --- APPLY PRECISION CUT (If needed) ---
                 if deficit_mb > 0:
                     yield {'action': 'log', 'message': f"> Safety Alert: {resource_name} is below safe limits."}
-                    yield {'action': 'log', 'message': f"> Needed: {deficit_mb:.2f} MB cleared."}
+                    yield {'action': 'log', 'message': f"> Needed: {deficit_mb:.2f} MB of KV cache cleared."}
 
                     current_c = int(final_params.get('-c', 4096))
                     tokens_to_drop = 0
@@ -635,6 +702,31 @@ class TuningWizard:
         self.best_config = {'params': final_params, 'tps': benchmark_result['tps']}
         yield {'action': 'save_best_params'}
 
+    # Keys the Phase 1/2 probes overwrite in the editor. -lv stays at 4 while tuning (the wizard parses
+    # the detailed log); MainWindow reverts it to the user's value when saving.
+    _PROBE_KEYS = ('-c', '-ngl', '-np', '-ctk', '-ctv', '--no-warmup')
+
+    def _user_context_size(self):
+        """The user's own -c (None when unset or 0 = model default)."""
+        value = self._get_param(self.initial_params, '-c', '--ctx-size')
+        try:
+            return int(value) or None
+        except (TypeError, ValueError):
+            return None
+
+    def _probe_value_resets(self, maximize_context):
+        """update_params that restore the user's values for probe keys not set by the chosen optimizations."""
+        resets = {}
+        for key in self._PROBE_KEYS:
+            if key in self.base_params:
+                continue
+            if key == '-c':
+                # Maximizing starts the search from 4096; otherwise offload is tuned for the user's context
+                resets[key] = '4096' if maximize_context else str(self._user_context_size() or 4096)
+            else:
+                resets[key] = self.initial_params.get(key, 'REMOVE')
+        return resets
+
     # --- HELPER: CALCULATE SAFE PROBE NGL ---
     def _calculate_safe_probe_ngl(self):
         """Returns 1 to force CPU-heavy load for safe probing."""
@@ -643,7 +735,7 @@ class TuningWizard:
     # --- STRATEGY HELPERS ---
     def _tune_single_gpu(self):
         yield {'action': 'log', 'message': "> Strategy: Single GPU Only"}
-        params = {'-ngl': '99', '--split-mode': 'none', '-mg': str(self.primary_gpu_id)}
+        params = {'-ngl': '99', '--split-mode': 'none', '-mg': str(max(0, self._ts_pos(self.primary_gpu_id)))}
         timeout = self._calculate_dynamic_timeout('ngl_test')
 
         # Use helper for robustness (even if single GPU, it handles retries/logging)
@@ -686,8 +778,11 @@ class TuningWizard:
 
         if total_vram > 0:
             # Sort by ID to ensure comma-separated string matches device ID order
-            sorted_gpus = sorted(gpus, key=lambda g: g['id'])
-            dist_props = [g.get('vram', {}).get('free_gb', 0) / total_vram for g in sorted_gpus]
+            # One entry per device, in --device order
+            free_by_id = {g['id']: g.get('vram', {}).get('free_gb', 0) for g in gpus}
+            order = [gid for gid in self._device_order() if gid in free_by_id]
+            total_vram = sum(free_by_id[gid] for gid in order) or total_vram
+            dist_props = [free_by_id[gid] / total_vram for gid in order]
             dist_ts_string = ",".join([f"{p:.3f}" for p in dist_props])
 
             yield {'action': 'log', 'message': f'> Using "Distributed" tensor split: {dist_ts_string}'}
@@ -712,6 +807,7 @@ class TuningWizard:
             return (yield from self._tune_dense_multi_cpu(user_choices))
 
     def _tune_context_size_adaptive(self, base_offload_params, strategy, target_limit):
+        self._refinement_resumes = 0
         yield {'action': 'log',
                'message': f"> Starting Bottom-Up Context Search (Doubling Strategy). Target: {target_limit}"}
 
@@ -810,8 +906,8 @@ class TuningWizard:
                                 info = self.last_successful_vram_info[lookup_id]
                                 free_mib = (info['total_gb'] - info['used_gb']) * 1024
 
-                                # Safety Buffer 600MB
-                                usable_slack_mib = max(0, free_mib - 600)
+                                # Keep the user's free-VRAM floor out of the usable slack
+                                usable_slack_mib = max(0, free_mib - self._vram_floor_mib())
                                 net_deficit_mib = added_vram_cost_mib - usable_slack_mib
 
                                 if net_deficit_mib > 0:
@@ -874,34 +970,11 @@ class TuningWizard:
             if level_success:
                 # --- EARLY EXIT SAFETY CHECK ---
                 should_stop_early = False
-                if getattr(self, 'ensure_safe_overhead', True) and hasattr(self, 'last_successful_vram_info') and self.last_successful_vram_info:
-                    try:
-                        # Use 'strategy' directly (it is an argument to _tune_context_size_adaptive)
-                        if strategy == 'single_gpu':
-                            p_id = self.primary_gpu_id
-                            lookup_id = p_id
-                            target_gpu = next((g for g in self.analysis.get('gpus', []) if g['id'] == p_id), None)
-                            if target_gpu and 'nvml_id' in target_gpu: lookup_id = target_gpu['nvml_id']
-
-                            if lookup_id in self.last_successful_vram_info:
-                                info = self.last_successful_vram_info[lookup_id]
-                                free_mib = (info['total_gb'] - info['used_gb']) * 1024
-                                if free_mib < 600:
-                                    yield {'action': 'log', 'message': f"  > Safety Limit Hit: Only {free_mib:.1f} MB free. Stopping search."}
-                                    should_stop_early = True
-
-                        elif strategy == 'multi_vram':
-                            total_surplus_mib = 0
-                            for gid, info in self.last_successful_vram_info.items():
-                                free_mib = (info['total_gb'] - info['used_gb']) * 1024
-                                total_surplus_mib += max(0, free_mib - 600)
-
-                            if total_surplus_mib < 256:
-                                yield {'action': 'log', 'message': f"  > Safety Limit Hit: System-wide surplus is {total_surplus_mib:.1f} MB. Stopping search."}
-                                should_stop_early = True
-
-                    except Exception as e:
-                        yield {'action': 'log', 'message': f"  > Safety Check Warning: {e}"}
+                if getattr(self, 'ensure_safe_overhead', True):
+                    limit_reason = self._vram_headroom_exhausted(strategy)
+                    if limit_reason:
+                        yield {'action': 'log', 'message': f"  > Safety Limit Hit: {limit_reason}. Stopping search."}
+                        should_stop_early = True
 
                 best_known_params = temp_params.copy()
                 current_ctx = next_ctx
@@ -946,32 +1019,11 @@ class TuningWizard:
                         low_ctx = mid_ctx
 
                         # --- EARLY EXIT SAFETY CHECK (Binary Search) ---
-                        if getattr(self, 'ensure_safe_overhead', True) and hasattr(self, 'last_successful_vram_info') and self.last_successful_vram_info:
-                            try:
-                                if strategy == 'single_gpu':
-                                    p_id = self.primary_gpu_id
-                                    lookup_id = p_id
-                                    target_gpu = next((g for g in self.analysis.get('gpus', []) if g['id'] == p_id), None)
-                                    if target_gpu and 'nvml_id' in target_gpu: lookup_id = target_gpu['nvml_id']
-
-                                    if lookup_id in self.last_successful_vram_info:
-                                        info = self.last_successful_vram_info[lookup_id]
-                                        free_mib = (info['total_gb'] - info['used_gb']) * 1024
-                                        if free_mib < 600:
-                                            yield {'action': 'log', 'message': f"  > Safety Limit Hit: Only {free_mib:.1f} MB free. Stopping search."}
-                                            break
-
-                                elif strategy == 'multi_vram':
-                                    total_surplus_mib = 0
-                                    for gid, info in self.last_successful_vram_info.items():
-                                        free_mib = (info['total_gb'] - info['used_gb']) * 1024
-                                        total_surplus_mib += max(0, free_mib - 600)
-
-                                    if total_surplus_mib < 256:
-                                        yield {'action': 'log', 'message': f"  > Safety Limit Hit: System-wide surplus is {total_surplus_mib:.1f} MB. Stopping search."}
-                                        break
-                            except Exception as e:
-                                yield {'action': 'log', 'message': f"  > Safety Check Warning: {e}"}
+                        if getattr(self, 'ensure_safe_overhead', True):
+                            limit_reason = self._vram_headroom_exhausted(strategy)
+                            if limit_reason:
+                                yield {'action': 'log', 'message': f"  > Safety Limit Hit: {limit_reason}. Stopping search."}
+                                break
                     else:
                         yield {'action': 'log', 'message': "  > Failed. Searching lower..."}
                         high_ctx = mid_ctx
@@ -981,37 +1033,23 @@ class TuningWizard:
                 current_ctx = low_ctx
                 best_known_params['-c'] = str(current_ctx)
 
-                # Check if there's meaningful surplus to continue doubling
-                should_stop_after_refinement = False
-                if getattr(self, 'ensure_safe_overhead', True) and hasattr(self, 'last_successful_vram_info') and self.last_successful_vram_info:
-                    try:
-                        if strategy == 'single_gpu':
-                            p_id = self.primary_gpu_id
-                            lookup_id = p_id
-                            target_gpu = next((g for g in self.analysis.get('gpus', []) if g['id'] == p_id), None)
-                            if target_gpu and 'nvml_id' in target_gpu: lookup_id = target_gpu['nvml_id']
-
-                            if lookup_id in self.last_successful_vram_info:
-                                info = self.last_successful_vram_info[lookup_id]
-                                free_mib = (info['total_gb'] - info['used_gb']) * 1024
-                                if free_mib < 600:
-                                    should_stop_after_refinement = True
-
-                        elif strategy == 'multi_vram':
-                            total_surplus_mib = 0
-                            for gid, info in self.last_successful_vram_info.items():
-                                free_mib = (info['total_gb'] - info['used_gb']) * 1024
-                                total_surplus_mib += max(0, free_mib - 600)
-
-                            if total_surplus_mib < 256:
-                                should_stop_after_refinement = True
-                    except Exception as e:
-                        yield {'action': 'log', 'message': f"  > Safety Check Warning: {e}"}
+                # Check if there's meaningful surplus to continue doubling. Without VRAM telemetry
+                # (macOS, no NVML/nvidia-smi) surplus can't be proven, and a failure that is not a
+                # VRAM limit (RAM, compute buffers...) repeats forever: stop in both cases, and cap
+                # the number of resumes so the search always terminates.
+                refinement_resumes = getattr(self, '_refinement_resumes', 0)
+                has_telemetry = bool(getattr(self, 'last_successful_vram_info', None))
+                should_stop_after_refinement = (not has_telemetry or
+                                                refinement_resumes >= self.MAX_REFINEMENT_RESUMES)
+                if not should_stop_after_refinement and getattr(self, 'ensure_safe_overhead', True):
+                    if self._vram_headroom_exhausted(strategy):
+                        should_stop_after_refinement = True
 
                 if should_stop_after_refinement:
                     yield {'action': 'log', 'message': "  > Refinement complete. No surplus left. Stopping search."}
                     break
                 else:
+                    self._refinement_resumes = refinement_resumes + 1
                     yield {'action': 'log', 'message': f"  > Refinement complete. Surplus detected — resuming doubling from {current_ctx}."}
                     continue
 
@@ -1041,9 +1079,9 @@ class TuningWizard:
             yield {'action': 'log', 'message': "\\n[PHASE 4.5] Optimizing VRAM usage (TS Back-Fill)..."}
             ts_vals = [float(x) for x in best_known_params['-ts'].split(',')]
             if len(ts_vals) >= 2:
-                primary_idx = self.primary_gpu_id
+                primary_idx = self._ts_pos(self.primary_gpu_id)
                 sec_idx = next((i for i in range(len(ts_vals)) if i != primary_idx), -1)
-                if sec_idx != -1:
+                if 0 <= primary_idx < len(ts_vals) and sec_idx != -1:
                     # Try shifting a small amount toward the primary (which typically has more headroom after context tuning)
                     back_fill_step = 0.01
                     for _ in range(10):
@@ -1507,7 +1545,37 @@ class TuningWizard:
             else:
                 dims.append(('Backend sampling', [('backend sampling on (-bs)', {'-bs': None})]))
 
+        # 6. MoE expert cache (llama.cpp v0.7.0+): GPU LRU cache for the experts kept in system RAM.
+        #    Up to ~2x decode speed when experts are offloaded; costs VRAM, so values are tried
+        #    smallest first and the dimension stops at the first out-of-memory.
+        is_moe = self.analysis.get('model_is_moe') or 'MoE' in str(self.analysis.get('model_architecture', ''))
+        if (sweep.get('moe_cache') and is_moe and self._experts_on_cpu(params)
+                and self._server_supports('--moe-cache-mib')):
+            current = str(self._get_param(params, '--moe-cache-mib', default='0'))
+            options = [] if current == '0' else [('MoE cache off', {'--moe-cache-mib': 'REMOVE'})]
+            options += [(f'--moe-cache-mib {mib}', {'--moe-cache-mib': str(mib)})
+                        for mib in self.MOE_CACHE_CANDIDATES_MIB if str(mib) != current]
+            dims.append((self.MOE_CACHE_DIMENSION, options))
+
         return [d for d in dims if d[1]]
+
+    def _experts_on_cpu(self, params):
+        """True when some MoE expert weights live in system RAM (-cmoe, -ncmoe N or an -ot ...exps=CPU rule)."""
+        if any(key in params and params[key] != 'REMOVE' for key in ('-cmoe', '--cpu-moe')):
+            return True
+        try:
+            if int(self._get_param(params, '-ncmoe', '--n-cpu-moe', default='0')) > 0:
+                return True
+        except (TypeError, ValueError):
+            pass
+        override = str(self._get_param(params, '-ot', '--override-tensor', default='') or '')
+        return bool(re.search(r'exps[^=,]*=CPU', override, re.IGNORECASE))
+
+    def _server_supports(self, flag):
+        """Whether the llama-server this wizard tunes accepts flag (True when the build cannot be queried)."""
+        executable = llama_cli.find_server_executable(self.llamacpp_dir, self.initial_params.get('Executable', ''))
+        cli_info = llama_cli.get_cli_info(executable)
+        return cli_info is None or cli_info.supports(flag)
 
     def _run_performance_sweep(self, final_params, baseline, sweep, strategy):
         """Coordinate-descent search over speed-related flags, keeping the found context size."""
@@ -1543,6 +1611,9 @@ class TuningWizard:
                 result = yield from self._run_final_benchmark(candidate_params, label=f'Sweep: {label}')
                 if not result['success']:
                     rows.append((label, None))
+                    if dim_name in self._ASCENDING_MEMORY_DIMENSIONS:
+                        yield {'action': 'log', 'message': "  > Out of memory: skipping the larger values of this dimension."}
+                        break
                     continue
                 rows.append((label, result))
                 score = self._sweep_score(result, metric)
@@ -1636,11 +1707,123 @@ class TuningWizard:
         else:
             yield {'action': 'log', 'message': "[ERROR] GPU list re-ordering failed. Tensor split may be incorrect."}
 
+    # --- PER-GPU VRAM FLOOR HELPERS ---
+    # Live telemetry (get_live_vram_usage) is keyed by the physical NVML index; -ts / -mg and the
+    # analysis GPU list use the logical llama.cpp (CUDA) id. These helpers return logical ids.
+    def _vram_floor_mib(self):
+        """Free VRAM (MiB) the user wants kept on EACH GPU."""
+        try:
+            return max(0.0, float(self.vram_floor_mb))
+        except (TypeError, ValueError):
+            return 600.0
+
+    def _device_order(self):
+        """
+        CUDA ids in the order llama.cpp indexes -ts and -mg. With --device/-dev that is the order of
+        the list ('--device CUDA1,CUDA0' puts CUDA1 at position 0); otherwise CUDA id order.
+        """
+        value = (self._get_param(self.base_params, '--device', '-dev')
+                 or self._get_param(self.initial_params, '--device', '-dev'))
+        if value:
+            entries = [e.strip() for e in str(value).split(',') if e.strip()]
+            matches = [re.fullmatch(r'(?i)cuda(\d+)', e) for e in entries]
+            if entries and all(matches):
+                return [int(m.group(1)) for m in matches]
+        ids = sorted(g['id'] for g in self.analysis.get('gpus', []) if 'id' in g)
+        return ids or [0]
+
+    def _ts_pos(self, cuda_id):
+        """Position of a CUDA device in -ts / -mg, or -1 when llama.cpp does not use it."""
+        order = self._device_order()
+        return order.index(cuda_id) if cuda_id in order else -1
+
+    def _physical_gpu_id(self, logical_id):
+        gpu = next((g for g in self.analysis.get('gpus', []) if g.get('id') == logical_id), None)
+        return gpu.get('nvml_id', logical_id) if gpu else logical_id
+
+    def _gpu_free_mib(self, vram_info):
+        """{logical GPU id: free MiB} from a live telemetry snapshot."""
+        if not vram_info:
+            return {}
+        gpus = self.analysis.get('gpus', [])
+        if not gpus:
+            return {gid: (info['total_gb'] - info['used_gb']) * 1024 for gid, info in vram_info.items()}
+        free = {}
+        for gpu in gpus:
+            info = vram_info.get(gpu.get('nvml_id', gpu.get('id')))
+            if info:
+                free[gpu['id']] = (info['total_gb'] - info['used_gb']) * 1024
+        return free
+
+    def _vram_floor_deficits(self, vram_info, gpu_ids=None):
+        """{logical GPU id: MiB missing} for each GPU (optionally only `gpu_ids`) under the per-GPU floor."""
+        floor = self._vram_floor_mib()
+        return {gid: floor - free for gid, free in self._gpu_free_mib(vram_info).items()
+                if (gpu_ids is None or gid in gpu_ids) and free < floor}
+
+    def _ts_shares(self, params):
+        """{CUDA id: fraction of the model} from a multi-GPU -ts (positions follow --device), or None."""
+        ts = params.get('-ts')
+        if not ts or ts == 'REMOVE':
+            return None
+        try:
+            vals = [max(0.0, float(x)) for x in str(ts).split(',')]
+        except ValueError:
+            return None
+        total = sum(vals)
+        if len(vals) < 2 or total <= 0:
+            return None
+        order = self._device_order()
+        return {(order[i] if i < len(order) else i): v / total for i, v in enumerate(vals)}
+
+    def _ts_gpu_ids(self, params):
+        """Logical ids of the GPUs that hold part of the model according to -ts (None without -ts)."""
+        shares = self._ts_shares(params)
+        return {gid for gid, share in shares.items() if share > 0} if shares else None
+
+    def _total_release_for_deficits(self, deficits, params):
+        """
+        KV/weight memory (MiB) to release in total so every GPU gets back to its floor.
+        A GPU holds only its -ts share of the KV cache, so clearing D MiB on it means releasing
+        D / share overall. Returns (MiB, GPU id that needs it) or (0.0, None).
+        """
+        shares = self._ts_shares(params)
+        needed, worst_gpu = 0.0, None
+        for gid, deficit in deficits.items():
+            share = shares.get(gid, 0.0) if shares else 1.0
+            if share <= 0:
+                continue  # holds no part of the model: nothing the wizard can release there
+            if deficit / share > needed:
+                needed, worst_gpu = deficit / share, gid
+        return needed, worst_gpu
+
+    def _vram_headroom_exhausted(self, strategy):
+        """Why the context search should stop (no VRAM left above the per-GPU floor), or None."""
+        free = self._gpu_free_mib(getattr(self, 'last_successful_vram_info', None))
+        if not free:
+            return None
+        floor = self._vram_floor_mib()
+        if strategy == 'single_gpu':
+            primary_free = free.get(self.primary_gpu_id)
+            if primary_free is not None and primary_free < floor:
+                return f"only {primary_free:.1f} MB free on GPU {self.primary_gpu_id} (floor {floor:.0f} MB)"
+        elif strategy == 'multi_vram':
+            # Every accepted load already keeps the floor on each GPU; only the VRAM above each GPU's
+            # own floor is room to grow (-ts balancing can move load between GPUs, so it adds up).
+            surplus = sum(max(0.0, f - floor) for f in free.values())
+            if surplus < 256:
+                return f"only {surplus:.1f} MB left above the {floor:.0f} MB per-GPU floor"
+        return None
+
     def _calculate_primary_first_tensor_split(self, gpus, model_size_gb, primary_gpu_id):
+        # Only the GPUs llama.cpp will use (--device), so -ts has one entry per device
+        order = self._device_order()
+        gpus = [g for g in (gpus or []) if g['id'] in order]
         if not gpus or len(gpus) < 2 or not isinstance(model_size_gb, (int, float)) or model_size_gb <= 0:
             return None
 
-        VRAM_SAFETY_BUFFER_GB = 1.0
+        # Per-GPU headroom for the initial guess; a large user floor must be kept on every GPU
+        VRAM_SAFETY_BUFFER_GB = max(1.0, self._vram_floor_mib() / 1024.0) if self._enforce_vram_floor else 1.0
 
         try:
             primary_gpu = next(gpu for gpu in gpus if gpu['id'] == primary_gpu_id)
@@ -1677,7 +1860,8 @@ class TuningWizard:
         else:
             return [1.0 / len(gpus)] * len(gpus)
 
-        ordered_proportions = [final_proportions[gpu['id']] for gpu in sorted(gpus, key=lambda g: g['id'])]
+        # -ts follows the --device order (CUDA id order when --device is not given)
+        ordered_proportions = [final_proportions[gid] for gid in self._device_order() if gid in final_proportions]
         return ordered_proportions
 
     def run_api_benchmark_requests(self):

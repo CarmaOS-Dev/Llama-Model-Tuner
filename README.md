@@ -279,6 +279,21 @@ You can create your own model_file.txt from scratch or save the model_file_examp
 
 ##   Change Log
 
+*   10/19/2026 - **llama.cpp b11723 sync (v0.57)** — full notes in [docs/llama.cpp-b11723.md](docs/llama.cpp-b11723.md)
+    *   **llama-server now listens on port 9931 by default** (8080 before llama.cpp v0.7.0). Models without `--port` opened the Web UI on the wrong port and every Tuning Wizard benchmark failed. The launcher now reads the default from your build and the real address from the server log
+    *   **Resource Guard counts RAM again** — host buffers are now logged as `CPU_Mapped` / `CPU_REPACK`, which the old pattern did not match
+    *   `--no-webui` is a deprecated alias: the launcher appends `--no-ui` (older builds keep `--no-webui`) and migrates saved commands
+    *   **Instant KV probe with `llama-fit-params`** — the wizard's Phase 2 no longer loads the model into a server (≈1 s instead of a full load) and the summary shows llama.cpp's own fit suggestion (`-c`/`-ngl`/`-ts`). Falls back to the old probe on builds without the tool
+    *   **MoE expert cache in the Performance Sweep** — for MoE models with experts in RAM (`-cmoe`/`-ncmoe`), tests `--moe-cache-mib` 512–4096 (up to ~2x faster generation), stopping at the first out-of-memory
+    *   **Benchmark dialog**: new fields `-lzm`, `-nkvo`, `--no-host`, `-nopo`, `--repack`; *Apply Best* maps `repack` to `-nr`
+    *   **Parameter database for build 11723** — 25 new flags: `--moe-cache-mib`, `--spec-draft-n-ubatch`, `--spec-draft-sampling`, `--spec-ngram-map-k*`/`-k4v*`, `--spec-synth-*`, draft CPU affinity group, `--cors-methods/-headers/-credentials`
+    *   New `docs/` reference with every llama-server parameter, verified log formats, API notes and the exact steps to repeat the sync
+    *   **Tune Model saves exactly the winning configuration** — probe values (`-c 4096`, `-np 1`, f16 KV, `--no-warmup`) no longer leak into the saved command when you uncheck an optimization; without *Maximize Context* your own `-c` is kept (it was saved as 4096)
+    *   Fixed an endless Phase 4 context search when VRAM telemetry is unavailable (e.g. macOS)
+    *   Fixed model paths with spaces: every flag after a quoted path was lost when loading/saving a command
+
+    > 🤖 All changes implemented by Claude Code (Claude Opus 5.5)
+
 *   10/14/2026 - **llama.cpp b10903 sync + performance testing tools (v0.56)**
     *   **Critical fixes for current llama.cpp builds**
         *   The Tuning Wizard proposed `--no-mmap` by default — recent llama-server builds **refuse to start** with it (`--no-mmap`/`--mmap`/`--mlock` were merged into `-lm/--load-mode`). Now proposes `-lm none`, or keeps your own `-lm` (e.g. `dio`)

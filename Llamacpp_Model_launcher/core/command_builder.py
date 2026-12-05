@@ -100,6 +100,10 @@ class CommandBuilder:
             # Find the last match, which is most likely the main model path
             last_match = path_matches[-1]
             split_point = last_match.end()
+            # A quoted path ("D:/my models/x.gguf") ends with its closing quote: keep it in the
+            # prefix, otherwise the suffix starts with a quote and swallows the following flags.
+            if split_point < len(command_str) and command_str[split_point] in '"\'':
+                split_point += 1
             prefix_str = command_str[:split_point]
             suffix_str = command_str[split_point:]
 

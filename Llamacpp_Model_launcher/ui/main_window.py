@@ -79,7 +79,9 @@ class MainWindow(QWidget):
         self.kv_memory_table_regex = re.compile(r"\|\s*-\s*(CUDA\d+)\s*\([^)]+\)\s+\|\s*[\d.]+\s*=\s*[\d.]+\s*\+\s*\([^)]*\+\s+([\d.]+)\s*\+\s+([\d.]+)\)\s*\+")
 
         # Capture Model Load Buffers (Resource Guard)
-        self.buffer_cpu_regex = re.compile(r"load_tensors:\s+CPU model buffer size\s+=\s+([\d.]+)\s+MiB", re.IGNORECASE)
+        # b11723 logs host buffers as "CPU_Mapped" (mmap) or "CPU_REPACK" (repacked weights); older builds "CPU".
+        self.buffer_cpu_regex = re.compile(r"load_tensors:\s+CPU(?:_Mapped|_REPACK)?\s+model buffer size\s+=\s+([\d.]+)\s+MiB",
+                                           re.IGNORECASE)
         self.buffer_cuda_regex = re.compile(r"load_tensors:\s+CUDA(\d+) model buffer size\s+=\s+([\d.]+)\s+MiB",
                                             re.IGNORECASE)
 
@@ -104,6 +106,9 @@ class MainWindow(QWidget):
         self.cuda_pci_regex = re.compile(r"using device CUDA(\d+) \(([^)\n]*)\) \(([0-9A-Fa-f]+:[0-9A-Fa-f]+:[0-9A-Fa-f.]+)\)")
         self.metal_oom_regex = re.compile(r"ggml_metal.*error|Metal.*allocation.*fail|newBufferWithLength.*failed", re.IGNORECASE)
         self.soft_failure_regex = re.compile(r"eval time\s*=\s*0\.00\s*ms\s*/\s*1\s*tokens", re.IGNORECASE)
+        # "llama_server: listening on http://127.0.0.1:9931" - the address the server really bound to
+        self.listening_regex = re.compile(r"listening on https?://(\[[^\]]+\]|[^\s:/]+):(\d+)")
+        self.server_listen_address = None
 
         self.wizard_found_layers = None
         self.wizard_found_context = None
@@ -242,12 +247,11 @@ class MainWindow(QWidget):
                             context_mib = float(match.group(2))  # context (KV cache) MiB
                             if context_mib > 0:
                                 # Derive total tokens from probe params
-                                # Probe uses -c 4096, n_parallel defaults to 4 slots
+                                # Probe uses -c 4096 with -np 1 (tuning_wizard PHASE 2), so the KV holds -c tokens
                                 probe_ctx = int(self.initial_params.get('-c', 4096)) if hasattr(self, 'initial_params') else 4096
                                 # n_ctx_slot may be capped to n_ctx_train; use the actual context from log
                                 actual_ctx = self.wizard_found_context if self.wizard_found_context else probe_ctx
-                                n_slots = 4  # default n_parallel
-                                total_tokens = actual_ctx * n_slots
+                                total_tokens = actual_ctx
                                 entry = (context_mib, device_label)
                                 if entry not in self.captured_kv_entries:
                                     self.captured_kv_entries.append(entry)
@@ -1004,13 +1008,20 @@ class MainWindow(QWidget):
         event.accept()
 
     def get_server_address_from_command(self):
-        host, port = 'localhost', '8080'
         params_from_editor = self.right_panel.get_parameters()
         params_dict = {p.key: p.value for p in params_from_editor}
-        host = params_dict.get('--host', '127.0.0.1')
-        if host == '127.0.0.1': host = 'localhost'
-        port = params_dict.get('--port', '8080')
-        return host, port
+        # --host may list several addresses (comma-separated) since llama.cpp v0.5.0; use the first one
+        host = (params_dict.get('--host') or '127.0.0.1').split(',')[0].strip()
+        port = params_dict.get('--port')
+        if not port:
+            # The default changed from 8080 to 9931 in llama.cpp v0.7.0: ask the installed build
+            port = '8080' if is_ninfer_params(params_from_editor) else llama_cli.default_port(self.get_cli_info())
+        return self._browser_host(host), str(port)
+
+    @staticmethod
+    def _browser_host(host):
+        """Loopback/wildcard bind addresses are reached through localhost."""
+        return 'localhost' if host in ('127.0.0.1', '0.0.0.0', '::', '[::]', '::1', '[::1]') else host
 
     def load_model(self):
         self.wizard_last_loaded_vram = None  # Reset VRAM snapshot
@@ -1018,6 +1029,7 @@ class MainWindow(QWidget):
         # Reset counters for resource guard
         self.detected_cpu_usage_mib = 0.0
         self.detected_gpu_usage_mib = {}
+        self.server_listen_address = None
 
         # Use per-model directory if set, otherwise fall back to global
         effective_dir = self.right_panel.get_llamacpp_dir() or self.llamacpp_dir
@@ -1051,12 +1063,14 @@ class MainWindow(QWidget):
                 "The server will probably refuse to start; remove or rename these flags.")
         self.left_panel.append_output(log_msg)
         print(f"\n[DIAGNOSTICS] LAUNCHING SERVER\n[DIAGNOSTICS] > {command_str}\n")
-        # Only auto-append --no-webui for Llama.cpp models (NInfer doesn't support it)
+        # Only auto-append --no-ui for Llama.cpp models (NInfer doesn't support it).
+        # --no-webui is a deprecated alias in recent builds; older builds only know --no-webui.
         if not is_ninfer:
-            if not self.left_panel.webui_checkbox.isChecked() and '--no-webui' not in command_str:
-                command_str += ' --no-webui'
+            if not self.left_panel.webui_checkbox.isChecked():
+                if not re.search(r'\s--no-(?:web)?ui\b', command_str):
+                    command_str += ' ' + llama_cli.preferred_flag(self.get_cli_info(), '--no-ui', '--no-webui')
             else:
-                command_str = re.sub(r'\s+--no-webui\b', '', command_str)
+                command_str = re.sub(r'\s+--no-(?:web)?ui\b', '', command_str)
         self.process = QProcess()
         self.process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
         self.process.readyReadStandardOutput.connect(self.handle_stdout)
@@ -1218,6 +1232,10 @@ class MainWindow(QWidget):
         text_to_append = self.output_buffer
         self.output_buffer = ""
 
+        listen_match = self.listening_regex.search(text_to_append)
+        if listen_match:
+            self.server_listen_address = (self._browser_host(listen_match.group(1)), listen_match.group(2))
+
         # Only show raw output if we are NOT running the wizard
         if self.wizard_generator is None and not self.wizard_is_benchmarking:
             self.left_panel.append_output(text_to_append)
@@ -1328,7 +1346,7 @@ class MainWindow(QWidget):
                 self._continue_wizard_benchmark()
             elif self.left_panel.open_on_load_checkbox.isChecked():
                 try:
-                    host, port = self.get_server_address_from_command()
+                    host, port = self.server_listen_address or self.get_server_address_from_command()
                     url_to_open = f'http://{host}:{port}/'
                     webbrowser.open(url_to_open)
                     self.left_panel.open_on_load_checkbox.setChecked(False)
@@ -1443,7 +1461,8 @@ class MainWindow(QWidget):
         # the wizard's benchmark requests hit the right server.
         wizard_host, wizard_port = self.get_server_address_from_command()
         self.wizard = TuningWizard(self.analysis_results, final_params_dict,
-                                   host=wizard_host, port=wizard_port)
+                                   host=wizard_host, port=wizard_port,
+                                   llamacpp_dir=self.right_panel.get_llamacpp_dir() or self.llamacpp_dir)
         self.wizard_generator = self.wizard.run_tuning_wizard()
         self._advance_wizard()
 

@@ -212,7 +212,7 @@ class SummaryPanel(QWidget):
             "border-radius: 4px; padding: 3px; font-size: 9pt; } "
             "QLineEdit:focus { border: 1px solid #4D90E2; }"
         )
-        self.vram_floor_input.setToolTip("Minimum VRAM to keep free (MB)")
+        self.vram_floor_input.setToolTip("Minimum VRAM to keep free on EACH GPU (MB)")
 
         ram_label = QLabel("Min RAM (MB):")
         ram_label.setStyleSheet("color: #AAA; font-size: 9pt; background: transparent;")
@@ -325,8 +325,13 @@ class SummaryPanel(QWidget):
         self.sweep_ubatch_checkbox.setToolTip("Mainly changes prompt processing speed. Larger values use more VRAM.")
         self.sweep_threads_checkbox = QCheckBox("CPU threads (only with CPU offload)")
         self.sweep_bs_checkbox = QCheckBox("Backend sampling (-bs, experimental)")
+        self.sweep_moe_cache_checkbox = QCheckBox("MoE expert cache (--moe-cache-mib, MoE with CPU experts)")
+        self.sweep_moe_cache_checkbox.setToolTip(
+            "GPU cache for the MoE experts kept in system RAM (-cmoe / -ncmoe), llama.cpp v0.7.0+.\n"
+            "Tests 512 / 1024 / 2048 / 4096 MiB, smallest first, until one runs out of VRAM.\n"
+            "Can nearly double generation speed when experts are offloaded.")
         for cb in (self.sweep_split_checkbox, self.sweep_spec_checkbox, self.sweep_ubatch_checkbox,
-                   self.sweep_threads_checkbox, self.sweep_bs_checkbox):
+                   self.sweep_threads_checkbox, self.sweep_moe_cache_checkbox, self.sweep_bs_checkbox):
             cb.setChecked(True)
             cb.setStyleSheet(WIDGET_STYLESHEET)
             sweep_layout.addWidget(cb)
@@ -439,6 +444,17 @@ class SummaryPanel(QWidget):
         add_row(self.model_summary_layout, "Model Size", f"{data.get('model_size_gb', 'N/A')} GB")
         add_row(self.model_summary_layout, "Model Layers", data.get('model_layers', 'N/A'))
         add_row(self.model_summary_layout, "Model Max Context", f"{data.get('model_max_context', 'N/A'):,}")
+        if data.get('kv_mb_per_token'):
+            kv_text = f"{data['kv_mb_per_token']:.4f} MB/token (f16)"
+            if data.get('kv_fixed_mib'):
+                kv_text += f" + {data['kv_fixed_mib']:.0f} MiB fixed state"
+            add_row(self.model_summary_layout, "KV Cache Cost", kv_text)
+        suggestion = data.get('fit_suggestion')
+        if suggestion:
+            add_row(self.model_summary_layout, "llama.cpp Fit Suggestion",
+                    ' '.join(f"{k} {v}" if v is not None else k for k, v in suggestion.items()))
+        self.sweep_moe_cache_checkbox.setEnabled(data.get('model_is_moe', False)
+                                                 or 'MoE' in str(data.get('model_architecture', '')))
 
         # Update Spinbox Max to Model Max
         model_max = int(data.get('model_max_context', 32768))
@@ -550,6 +566,7 @@ class SummaryPanel(QWidget):
                 'speculative': self.sweep_spec_checkbox.isChecked(),
                 'ubatch': self.sweep_ubatch_checkbox.isChecked(),
                 'threads': self.sweep_threads_checkbox.isChecked(),
+                'moe_cache': self.sweep_moe_cache_checkbox.isChecked() and self.sweep_moe_cache_checkbox.isEnabled(),
                 'backend_sampling': self.sweep_bs_checkbox.isChecked(),
             },
         }

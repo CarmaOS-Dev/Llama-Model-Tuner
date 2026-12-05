@@ -40,8 +40,21 @@ BENCH_FIELDS = [
     ('-t', 'Threads (-t)', ('-t', '--threads'), 'Only matters with CPU offload, e.g. 6,10'),
     ('-ncmoe', 'MoE layers on CPU (-ncmoe)', ('-ncmoe', '--n-cpu-moe'), 'e.g. 0-20+4'),
     ('-lm', 'Load mode (-lm)', ('-lm', '--load-mode'), 'auto, none, mmap, dio...'),
+    ('-lzm', 'Lazy mode (-lzm)', ('-lzm', '--lazy-mode'), 'on, auto, off - on-demand reading of large tensors'),
+    ('-nkvo', 'No KV offload (-nkvo)', (), '0,1 - 1 keeps the KV cache in system RAM'),
+    ('--no-host', 'No host buffer (--no-host)', (), '0,1 - bypass the host buffer'),
+    ('-nopo', 'No op offload (-nopo)', (), '0,1 - 1 disables offloading host tensor ops to the GPU'),
+    ('--repack', 'Repack (--repack)', (), '0,1 - CPU weight repacking (default 1)'),
     ('-ot', 'Override tensor (-ot)', ('-ot', '--override-tensor'), 'Overrides separated by ";"'),
 ]
+
+# Server switches that map to a llama-bench 0|1 field (pre-filled with 1 when the model uses the switch)
+_SWITCH_PREFILL = {
+    '-nkvo': ('-nkvo', '--no-kv-offload'),
+    '--no-host': ('--no-host',),
+    '-nopo': ('--no-op-offload',),
+    '--repack': ('-nr', '--no-repack'),
+}
 
 # llama-bench JSON field -> (server flag, converter)
 _JSON_TO_SERVER = {
@@ -64,6 +77,7 @@ _JSON_TO_SERVER = {
     'no_kv_offload': ('-nkvo', lambda v: None if v else 'REMOVE'),
     'no_host': ('--no-host', lambda v: None if v else 'REMOVE'),
     'no_op_offload': ('--no-op-offload', lambda v: None if v else 'REMOVE'),
+    'repack': ('-nr', lambda v: 'REMOVE' if v else None),  # repack=false -> server switch -nr
 }
 
 # Values meaning "llama.cpp default", applied as removal of the flag instead of writing it out
@@ -200,7 +214,11 @@ class BenchDialog(QDialog):
         defaults = {'-p': '512', '-n': '128', '-d': '0'}
         for flag, _, aliases, _ in BENCH_FIELDS:
             value = defaults.get(flag, self._model_value(aliases))
-            if flag == '-ngl':
+            if flag in _SWITCH_PREFILL:
+                # Leave empty (llama-bench default) unless the model uses the switch
+                used = any(alias in self.model_params for alias in _SWITCH_PREFILL[flag])
+                value = ('0' if flag == '--repack' else '1') if used else ''
+            elif flag == '-ngl':
                 value = {'all': '99', 'auto': ''}.get(value, value)
             elif flag in ('-ts', '-dev'):
                 value = value.replace(',', '/')  # llama-bench separates per-GPU values with '/'

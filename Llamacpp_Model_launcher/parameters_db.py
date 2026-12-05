@@ -72,12 +72,12 @@ The Tuning Wizard is an automated system that finds the "Perfect Fit" for your m
     *   **Multi-GPU (VRAM)**: *(Windows/NVIDIA only)* Splits the model across all GPUs.
     *   **Multi-GPU + CPU**: *(Windows/NVIDIA only)* Uses all VRAM, then spills the rest to System RAM.
 *   **Maximize Context**: If checked, the wizard will try to increase the Context Size (`-c`) as high as possible without crashing.
-*   **Ensure Safe Overhead**: If checked, the wizard reserves a memory buffer for the OS to prevent system freezing. **Uncheck this at your own risk.**
+*   **Ensure Safe Overhead**: If checked, the wizard reserves a memory buffer for the OS to prevent system freezing. **Min VRAM** is kept free on **each** GPU (with 2 GPUs and 1024 MB, both keep 1024 MB free); **Min RAM** applies to System RAM. **Uncheck this at your own risk.**
 *   **Target Limit**: You can set a specific context limit (e.g., 16384), or leave it on "Auto" to go as high as hardware permits.
 
 **What the Wizard Does:**
 1.  **Phase 1**: Detects architecture (Dense vs MoE, Vision models) and layer counts.
-2.  **Phase 2**: Probes the "KV Cache" cost per token.
+2.  **Phase 2**: Probes the "KV Cache" cost per token. With `llama-fit-params` (llama.cpp v0.6+) this takes about a second and needs no server launch; llama.cpp's own fit suggestion (`-c`/`-ngl`/`-ts`) is shown in the summary.
 3.  **Phase 3**: Finds the optimal Layer Offload (`-ngl`) and Tensor Split (`-ts`) to balance VRAM usage.
 4.  **Phase 4**: Iteratively increases context size until memory is full.
 5.  **Benchmark**: Runs a final speed test through the server API and reports generation speed (TG t/s), prompt processing speed (PP t/s) and, with speculative decoding, the draft acceptance rate.
@@ -86,6 +86,7 @@ The Tuning Wizard is an automated system that finds the "Perfect Fit" for your m
     *   **Speculative decoding depth**: `--spec-draft-n-max` 1-5 for models with built-in MTP layers (detected from the GGUF), or 2-12 with a draft model (`-md`).
     *   **Micro-batch** `-ub` 256/512/1024/2048 (prompt processing speed vs. VRAM).
     *   **CPU threads** (only when weights are offloaded to RAM). On hybrid Intel CPUs the P-core count is tested.
+    *   **MoE expert cache** `--moe-cache-mib` 512-4096 (MoE models with experts in RAM via `-cmoe`/`-ncmoe`; llama.cpp v0.7.0+). Tested smallest first and stops at the first out-of-memory.
     *   **Backend sampling** `-bs` (experimental, off by default).
 
     Choose **Rank by** = generation, prompt processing or balanced. Candidates that run out of memory are simply skipped. Every measurement is appended to `benchmark_history.jsonl`.
@@ -107,7 +108,8 @@ The Tuning Wizard is an automated system that finds the "Perfect Fit" for your m
 ### 4c. llama.cpp Build Compatibility 🔧
 
 The launcher reads `llama-server --help` from your llama.cpp directory, so it always knows which flags your build accepts:
-*   **Automatic migration** when loading: `--no-mmap` → `-lm none`, `--mlock` → `-lm mlock`, `--draft N` → `--spec-draft-n-max N`, `--draft-min` → `--spec-draft-n-min`, and boolean flags stored with a value (`--context-shift disabled`). The editor is updated so you can **Save** the fixed command.
+*   **Automatic migration** when loading: `--no-mmap` → `-lm none`, `--mlock` → `-lm mlock`, `--draft N` → `--spec-draft-n-max N`, `--draft-min` → `--spec-draft-n-min`, `--no-webui` → `--no-ui`, and boolean flags stored with a value (`--context-shift disabled`). The editor is updated so you can **Save** the fixed command.
+*   **Server port**: llama-server listens on **9931** by default since llama.cpp v0.7.0 (8080 before). Without `--port`, the launcher reads the default from your build and the real address from the `listening on` log line, so Auto-Open Web UI and the wizard benchmarks always reach the right port.
 *   **Warnings** for flags your build does not recognise (the server would refuse to start).
 *   **Duplicate aliases** (`-sm` + `--split-mode`) are collapsed, keeping the last one.
 *   **Commands browser**: flags that exist in your build but not in the built-in database appear in the group *"Detected in your llama.cpp build"*, so new llama.cpp features are available immediately after updating.
@@ -298,7 +300,7 @@ Note: On macOS Apple Silicon, all layers are already in unified memory accessibl
 """
 
 # This file contains the structured database of all Llama.cpp parameters.
-# Synced with llama-server build 10903 (0.4.0-dev). Flags that exist in your installed
+# Synced with llama-server build 11723 (0.7.0-dev); see docs/llama.cpp-b11723.md. Flags that exist in your installed
 # build but are missing here are still shown in the Commands browser, under
 # "Detected in your llama.cpp build" (read live from `llama-server --help`).
 
@@ -339,6 +341,7 @@ LLAMA_CPP_PARAMETERS = [
             {'name': 'Override Tensor', 'id': 'override-tensor', 'type': 'text', 'default': '', 'description': 'Override tensor buffer type: <tensor name pattern>=<buffer type>,... e.g. "blk\\.(3[0-9])\\.ffn_.*_exps=CPU". Environment variable: LLAMA_ARG_OVERRIDE_TENSOR', 'prefix': '-ot'},
             {'name': 'CPU MoE', 'id': 'cpu-moe', 'type': 'checkbox', 'default': False, 'description': 'Keep all Mixture of Experts (MoE) weights in the CPU. Environment variable: LLAMA_ARG_CPU_MOE', 'prefix': '-cmoe'},
             {'name': 'N CPU MoE', 'id': 'n-cpu-moe', 'type': 'number', 'default': '0', 'description': 'Keep the MoE expert weights of the first N layers in the CPU. Environment variable: LLAMA_ARG_N_CPU_MOE', 'prefix': '-ncmoe'},
+            {'name': 'MoE Expert Cache (MiB)', 'id': 'moe-cache-mib', 'type': 'number', 'default': '1024', 'description': 'NEW (v0.7.0): GPU cache in MiB for the MoE experts kept in the CPU (-cmoe / -ncmoe). With several GPUs it is split among them like the layers (-ts). Up to ~2x faster generation when experts are offloaded; costs VRAM (default: 0, disabled). Experimental. The Tuning Wizard sweep can test it. Environment variable: LLAMA_ARG_MOE_CACHE_MIB', 'prefix': '--moe-cache-mib'},
             {'name': 'N CPU FFN (Dense)', 'id': 'n-cpu-ffn', 'type': 'number', 'default': '0', 'description': 'NEW: keep the dense FFN weights of the first N layers in the CPU (dense models; the -ncmoe equivalent for non-MoE). Usually faster than lowering -ngl because attention stays on the GPU. Environment variable: LLAMA_ARG_N_CPU_FFN', 'prefix': '-ncffn'},
             {'name': 'No KV Offload', 'id': 'no-kv-offload', 'type': 'checkbox', 'default': False, 'description': 'Keep the KV cache in system RAM instead of VRAM (default: KV offload enabled). Environment variable: LLAMA_ARG_KV_OFFLOAD', 'prefix': '-nkvo'},
             {'name': 'No Host Buffer', 'id': 'no-host', 'type': 'checkbox', 'default': False, 'description': 'Bypass the host buffer, allowing extra buffer types to be used. Environment variable: LLAMA_ARG_NO_HOST', 'prefix': '--no-host'},
@@ -402,6 +405,8 @@ LLAMA_CPP_PARAMETERS = [
             {'name': 'Draft Max Tokens', 'id': 'spec-draft-n-max', 'type': 'number', 'default': '3', 'description': 'Number of tokens to draft per step (default: 3). Replaces the removed --draft/--draft-max. MTP usually peaks at 2-4. Environment variable: LLAMA_ARG_SPEC_DRAFT_N_MAX', 'prefix': '--spec-draft-n-max'},
             {'name': 'Draft Min Tokens', 'id': 'spec-draft-n-min', 'type': 'number', 'default': '0', 'description': 'Minimum number of draft tokens (default: 0). Replaces the removed --draft-min. Environment variable: LLAMA_ARG_SPEC_DRAFT_N_MIN', 'prefix': '--spec-draft-n-min'},
             {'name': 'Draft P Min', 'id': 'draft-p-min', 'type': 'number', 'default': '0.0', 'description': 'Minimum speculative decoding probability (greedy) (default: 0.00). Environment variable: LLAMA_ARG_SPEC_DRAFT_P_MIN', 'prefix': '--draft-p-min'},
+            {'name': 'Draft Sampling', 'id': 'spec-draft-sampling', 'type': 'select', 'default': 'greedy', 'options': ['greedy', 'probabilistic'], 'description': 'How the draft is sampled: greedy takes its argmax, probabilistic samples it and has the target verify by rejection sampling (default: greedy). Environment variable: LLAMA_ARG_SPEC_DRAFT_SAMPLING', 'prefix': '--spec-draft-sampling'},
+            {'name': 'Draft UBatch Size', 'id': 'spec-draft-n-ubatch', 'type': 'number', 'default': '256', 'description': 'NEW (v0.7.0): physical maximum batch size of the draft context; use a smaller value to spare VRAM (default: 0 = same as -ub). Environment variable: LLAMA_ARG_SPEC_DRAFT_N_UBATCH', 'prefix': '--spec-draft-n-ubatch'},
             {'name': 'Draft P Split', 'id': 'draft-p-split', 'type': 'number', 'default': '0.10', 'description': 'Speculative decoding split probability (default: 0.10). Environment variable: LLAMA_ARG_SPEC_DRAFT_P_SPLIT', 'prefix': '--draft-p-split'},
             {'name': 'Spec Default Config', 'id': 'spec-default', 'type': 'checkbox', 'default': False, 'description': 'Enable the default speculative decoding config', 'prefix': '--spec-default'},
             {'name': 'Model Draft', 'id': 'model-draft', 'type': 'text', 'default': '', 'description': 'Draft model for speculative decoding (default: unused). Environment variable: LLAMA_ARG_SPEC_DRAFT_MODEL', 'prefix': '-md'},
@@ -422,15 +427,38 @@ LLAMA_CPP_PARAMETERS = [
             {'name': 'N-gram Simple Size N', 'id': 'spec-ngram-simple-size-n', 'type': 'number', 'default': '12', 'description': 'Lookup n-gram length for ngram-simple (default: 12)', 'prefix': '--spec-ngram-simple-size-n'},
             {'name': 'N-gram Simple Size M', 'id': 'spec-ngram-simple-size-m', 'type': 'number', 'default': '48', 'description': 'Draft m-gram length for ngram-simple (default: 48)', 'prefix': '--spec-ngram-simple-size-m'},
             {'name': 'N-gram Simple Min Hits', 'id': 'spec-ngram-simple-min-hits', 'type': 'number', 'default': '1', 'description': 'Minimum hits for ngram-simple (default: 1)', 'prefix': '--spec-ngram-simple-min-hits'},
+            {'name': 'N-gram Map-K Size N', 'id': 'spec-ngram-map-k-size-n', 'type': 'number', 'default': '12', 'description': 'Lookup n-gram length for ngram-map-k (default: 12)', 'prefix': '--spec-ngram-map-k-size-n'},
+            {'name': 'N-gram Map-K Size M', 'id': 'spec-ngram-map-k-size-m', 'type': 'number', 'default': '48', 'description': 'Draft m-gram length for ngram-map-k (default: 48)', 'prefix': '--spec-ngram-map-k-size-m'},
+            {'name': 'N-gram Map-K Min Hits', 'id': 'spec-ngram-map-k-min-hits', 'type': 'number', 'default': '1', 'description': 'Minimum hits for ngram-map-k (default: 1)', 'prefix': '--spec-ngram-map-k-min-hits'},
+            {'name': 'N-gram Map-K4V Size N', 'id': 'spec-ngram-map-k4v-size-n', 'type': 'number', 'default': '12', 'description': 'Lookup n-gram length for ngram-map-k4v (default: 12)', 'prefix': '--spec-ngram-map-k4v-size-n'},
+            {'name': 'N-gram Map-K4V Size M', 'id': 'spec-ngram-map-k4v-size-m', 'type': 'number', 'default': '48', 'description': 'Draft m-gram length for ngram-map-k4v (default: 48)', 'prefix': '--spec-ngram-map-k4v-size-m'},
+            {'name': 'N-gram Map-K4V Min Hits', 'id': 'spec-ngram-map-k4v-min-hits', 'type': 'number', 'default': '1', 'description': 'Minimum hits for ngram-map-k4v (default: 1)', 'prefix': '--spec-ngram-map-k4v-min-hits'},
+            {'name': 'Synthetic Acceptance Length', 'id': 'spec-synth-len', 'type': 'number', 'default': '', 'description': 'Benchmarking only: target mean synthetic acceptance length, including the target token. Environment variable: LLAMA_ARG_SPEC_SYNTH_LEN', 'prefix': '--spec-synth-len'},
+            {'name': 'Synthetic Acceptance Rates', 'id': 'spec-synth-rates', 'type': 'text', 'default': '', 'description': 'Benchmarking only: comma-separated per-position synthetic acceptance probabilities P0,P1,... Environment variable: LLAMA_ARG_SPEC_SYNTH_RATES', 'prefix': '--spec-synth-rates'},
             {'name': 'Lookup Cache Static', 'id': 'lookup-cache-static', 'type': 'text', 'default': '', 'description': 'Path to static lookup cache for lookup decoding (not updated by generation)', 'prefix': '-lcs'},
             {'name': 'Lookup Cache Dynamic', 'id': 'lookup-cache-dynamic', 'type': 'text', 'default': '', 'description': 'Path to dynamic lookup cache for lookup decoding (updated by generation)', 'prefix': '-lcd'},
+        ]
+    },
+    {
+        "name": "Speculative Decoding: Draft CPU Affinity",
+        "collapsed": True,
+        "parameters": [
+            {'name': 'Draft CPU Mask', 'id': 'spec-draft-cpu-mask', 'type': 'text', 'default': '', 'description': 'Draft model CPU affinity mask (hex). Complements --spec-draft-cpu-range (default: same as --cpu-mask)', 'prefix': '-Cd'},
+            {'name': 'Draft CPU Range', 'id': 'spec-draft-cpu-range', 'type': 'text', 'default': '', 'description': 'Range of CPUs for draft model affinity, lo-hi. Complements --spec-draft-cpu-mask', 'prefix': '-Crd'},
+            {'name': 'Draft CPU Strict', 'id': 'spec-draft-cpu-strict', 'type': 'select', 'default': '0', 'options': ['0', '1'], 'description': 'Use strict CPU placement for the draft model (default: same as --cpu-strict)', 'prefix': '--spec-draft-cpu-strict'},
+            {'name': 'Draft Priority', 'id': 'spec-draft-prio', 'type': 'select', 'default': '0', 'options': ['0', '1', '2', '3'], 'description': 'Draft process/thread priority: 0-normal, 1-medium, 2-high, 3-realtime (default: 0)', 'prefix': '--spec-draft-prio'},
+            {'name': 'Draft Poll', 'id': 'spec-draft-poll', 'type': 'select', 'default': '0', 'options': ['0', '1'], 'description': 'Use polling to wait for draft model work (default: same as --poll)', 'prefix': '--spec-draft-poll'},
+            {'name': 'Draft CPU Mask Batch', 'id': 'spec-draft-cpu-mask-batch', 'type': 'text', 'default': '', 'description': 'Draft model CPU affinity mask for batch processing (default: same as --cpu-mask)', 'prefix': '-Cbd'},
+            {'name': 'Draft CPU Strict Batch', 'id': 'spec-draft-cpu-strict-batch', 'type': 'select', 'default': '0', 'options': ['0', '1'], 'description': 'Use strict CPU placement for draft batch processing (default: --spec-draft-cpu-strict)', 'prefix': '--spec-draft-cpu-strict-batch'},
+            {'name': 'Draft Priority Batch', 'id': 'spec-draft-prio-batch', 'type': 'select', 'default': '0', 'options': ['0', '1', '2', '3'], 'description': 'Draft batch process/thread priority: 0-normal, 1-medium, 2-high, 3-realtime (default: 0)', 'prefix': '--spec-draft-prio-batch'},
+            {'name': 'Draft Poll Batch', 'id': 'spec-draft-poll-batch', 'type': 'select', 'default': '0', 'options': ['0', '1'], 'description': 'Use polling to wait for draft batch work (default: --spec-draft-poll)', 'prefix': '--spec-draft-poll-batch'},
         ]
     },
     {
         "name": "Prompt Cache & Context Checkpoints",
         "collapsed": True,
         "parameters": [
-            {'name': 'Cache RAM', 'id': 'cache-ram', 'type': 'number', 'default': '8192', 'description': 'Maximum host-RAM prompt cache size in MiB (default: 8192, -1 = no limit, 0 = disable). Speeds up resuming long conversations. Environment variable: LLAMA_ARG_CACHE_RAM', 'prefix': '-cram'},
+            {'name': 'Cache RAM', 'id': 'cache-ram', 'type': 'number', 'default': '8192', 'description': 'Maximum host-RAM prompt cache size in MiB (default: 8192, 0 for decision models, -1 = no limit, 0 = disable). Speeds up resuming long conversations. Environment variable: LLAMA_ARG_CACHE_RAM', 'prefix': '-cram'},
             {'name': 'Context Checkpoints', 'id': 'ctx-checkpoints', 'type': 'number', 'default': '8', 'description': 'Max number of context checkpoints per slot (default: 32). Needed by SWA/hybrid models (Gemma, Qwen3.x) to avoid full prompt re-processing. Environment variable: LLAMA_ARG_CTX_CHECKPOINTS', 'prefix': '-ctxcp'},
             {'name': 'Checkpoint Min Step', 'id': 'checkpoint-min-step', 'type': 'number', 'default': '8192', 'description': 'Minimum spacing between context checkpoints in tokens (default: 8192, 0 = no minimum). Environment variable: LLAMA_ARG_CHECKPOINT_MIN_SPACING_NT', 'prefix': '-cms'},
             {'name': 'No Cache Idle Slots', 'id': 'no-cache-idle-slots', 'type': 'checkbox', 'default': False, 'description': 'Do not save idle slots to the prompt cache on new tasks (default: enabled, requires cache-ram). Environment variable: LLAMA_ARG_CACHE_IDLE_SLOTS', 'prefix': '--no-cache-idle-slots'},
@@ -576,7 +604,7 @@ LLAMA_CPP_PARAMETERS = [
         "collapsed": True,
         "parameters": [
             {'name': 'Host', 'id': 'host', 'type': 'text', 'default': '127.0.0.1', 'description': 'IP address to listen, or bind to a UNIX socket if it ends with .sock (default: 127.0.0.1). Use 0.0.0.0 to expose on the LAN.', 'prefix': '--host'},
-            {'name': 'Port', 'id': 'port', 'type': 'number', 'default': '8080', 'description': 'Port to listen (default: 8080)', 'prefix': '--port'},
+            {'name': 'Port', 'id': 'port', 'type': 'number', 'default': '9931', 'description': 'Port to listen (default: 9931 since llama.cpp v0.7.0 / b11669; 8080 in older builds). Environment variable: LLAMA_ARG_PORT', 'prefix': '--port'},
             {'name': 'Alias', 'id': 'alias', 'type': 'text', 'default': '', 'description': 'Model name aliases, comma-separated (used by the API)', 'prefix': '-a'},
             {'name': 'Tags', 'id': 'tags', 'type': 'text', 'default': '', 'description': 'Model tags, comma-separated (informational)', 'prefix': '--tags'},
             {'name': 'API Key', 'id': 'api-key', 'type': 'text', 'default': '', 'description': 'API key(s) for authentication, comma-separated (default: none)', 'prefix': '--api-key'},
@@ -588,13 +616,16 @@ LLAMA_CPP_PARAMETERS = [
             {'name': 'Threads HTTP', 'id': 'threads-http', 'type': 'number', 'default': '-1', 'description': 'Number of threads used to process HTTP requests (default: -1)', 'prefix': '--threads-http'},
             {'name': 'SSE Ping Interval', 'id': 'sse-ping-interval', 'type': 'number', 'default': '30', 'description': 'Server SSE ping interval in seconds (-1 = disabled, default: 30)', 'prefix': '--sse-ping-interval'},
             {'name': 'Sleep Idle Seconds', 'id': 'sleep-idle-seconds', 'type': 'number', 'default': '-1', 'description': 'Seconds of idleness after which the server sleeps and frees memory (default: -1 = disabled)', 'prefix': '--sleep-idle-seconds'},
-            {'name': 'No Web UI', 'id': 'no-webui', 'type': 'checkbox', 'default': False, 'description': 'Disable the Web UI (default: enabled)', 'prefix': '--no-webui'},
+            {'name': 'No Web UI', 'id': 'no-ui', 'type': 'checkbox', 'default': False, 'description': 'Disable the Web UI (default: enabled). --no-webui is the deprecated alias used by older builds. Environment variable: LLAMA_ARG_UI', 'prefix': '--no-ui'},
             {'name': 'Web UI Config', 'id': 'ui-config', 'type': 'text', 'default': '', 'description': 'JSON with default Web UI settings', 'prefix': '--ui-config'},
             {'name': 'Web UI Config File', 'id': 'ui-config-file', 'type': 'text', 'default': '', 'description': 'JSON file with default Web UI settings', 'prefix': '--ui-config-file'},
             {'name': 'Path', 'id': 'path', 'type': 'text', 'default': '', 'description': 'Path to serve static files from', 'prefix': '--path'},
             {'name': 'API Prefix', 'id': 'api-prefix', 'type': 'text', 'default': '', 'description': 'Prefix path the server serves from, without the trailing slash', 'prefix': '--api-prefix'},
             {'name': 'Reuse Port', 'id': 'reuse-port', 'type': 'checkbox', 'default': False, 'description': 'Allow multiple sockets to bind to the same port', 'prefix': '--reuse-port'},
             {'name': 'CORS Origins', 'id': 'cors-origins', 'type': 'text', 'default': 'localhost', 'description': "Comma-separated list of allowed CORS origins (default: *). 'localhost' only reflects localhost origins", 'prefix': '--cors-origins'},
+            {'name': 'CORS Methods', 'id': 'cors-methods', 'type': 'text', 'default': 'GET, POST, DELETE, OPTIONS', 'description': 'Comma-separated list of allowed CORS methods (default: GET, POST, DELETE, OPTIONS). Environment variable: LLAMA_ARG_CORS_METHODS', 'prefix': '--cors-methods'},
+            {'name': 'CORS Headers', 'id': 'cors-headers', 'type': 'text', 'default': '*', 'description': 'Comma-separated list of allowed CORS headers (default: *). Environment variable: LLAMA_ARG_CORS_HEADERS', 'prefix': '--cors-headers'},
+            {'name': 'No CORS Credentials', 'id': 'no-cors-credentials', 'type': 'checkbox', 'default': False, 'description': 'Disallow credentials for CORS (default: allowed). With --cors-origins * the Origin header is echoed back and credentials are always allowed. Environment variable: LLAMA_ARG_CORS_CREDENTIALS', 'prefix': '--no-cors-credentials'},
             {'name': 'SSL Key File', 'id': 'ssl-key-file', 'type': 'text', 'default': '', 'description': 'Path to a PEM-encoded SSL private key', 'prefix': '--ssl-key-file'},
             {'name': 'SSL Cert File', 'id': 'ssl-cert-file', 'type': 'text', 'default': '', 'description': 'Path to a PEM-encoded SSL certificate', 'prefix': '--ssl-cert-file'},
             {'name': 'Embeddings', 'id': 'embeddings', 'type': 'checkbox', 'default': False, 'description': 'Restrict to embedding use case; use only with dedicated embedding models', 'prefix': '--embeddings'},

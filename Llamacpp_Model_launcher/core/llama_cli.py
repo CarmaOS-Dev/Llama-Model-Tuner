@@ -252,6 +252,13 @@ _RENAMES = {
     '--draft-n-min': '--spec-draft-n-min',
 }
 
+# Deprecated aliases that still work but are announced as deprecated in the server log (b11723).
+# Upgraded only when the build knows the new spelling.
+_ALIAS_UPGRADES = {
+    '--webui': '--ui',
+    '--no-webui': '--no-ui',
+}
+
 _LOAD_MODE_FLAGS = ('--no-mmap', '--mmap', '--mlock')
 
 # Options that may legitimately appear several times in one command.
@@ -319,6 +326,12 @@ def migrate_parameters(params, cli_info):
             result.append(Parameter(new_key, value))
             continue
 
+        if key in _ALIAS_UPGRADES and cli_info is not None and cli_info.supports(_ALIAS_UPGRADES[key]):
+            new_key = _ALIAS_UPGRADES[key]
+            notes.append(f"Replaced deprecated alias '{key}' with '{new_key}'.")
+            result.append(Parameter(new_key, value))
+            continue
+
         if cli_info is not None and cli_info.is_removed(key):
             notes.append(f"Dropped '{key}': removed from this llama.cpp build "
                          f"({cli_info.entry(key).description[:90]}).")
@@ -356,6 +369,24 @@ def dedupe_aliases(params, cli_info):
             continue
         result.append(p)
     return result, notes
+
+
+_LEGACY_DEFAULT_PORT = '8080'  # llama-server default before v0.7.0 (b11669); now 9931
+
+
+def default_port(cli_info):
+    """The port llama-server listens on when --port is not given, read from the build's --help."""
+    entry = cli_info.entry('--port') if cli_info is not None else None
+    if entry is not None:
+        match = re.search(r'default:\s*(\d+)', entry.description)
+        if match:
+            return match.group(1)
+    return _LEGACY_DEFAULT_PORT
+
+
+def preferred_flag(cli_info, new_flag, old_flag):
+    """new_flag if the build supports it, otherwise the older spelling (e.g. --no-ui vs --no-webui)."""
+    return new_flag if cli_info is not None and cli_info.supports(new_flag) else old_flag
 
 
 _NOT_BROWSABLE = {'-h', '--completion-bash', '--version', '--list-devices', '-cl'}
