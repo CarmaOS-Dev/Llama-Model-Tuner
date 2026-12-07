@@ -279,6 +279,25 @@ You can create your own model_file.txt from scratch or save the model_file_examp
 
 ##   Change Log
 
+*   12/05/2026 - **llama.cpp v1.1.1 (b12977) sync + Qwen4 (v0.58)** — full notes in [docs/llama.cpp-b12977.md](docs/llama.cpp-b12977.md)
+    *   **Qwen4-35B-A3B ready** (needs llama.cpp b12977 or newer). Its 10–22 GB per-layer "engram" table never goes to the GPU, so the wizard now sizes VRAM without it: a 34 GB Q4 file needs ~23 GB of VRAM and fits on 2× 16 GB GPUs. It keeps the table in RAM (`-lzm off`, faster) when there is room and reads it from disk (`-lzm on`) otherwise, proposes MTP at depth 2, and tests `-sm tensor` on several GPUs (also with the vision projector on the CPU)
+    *   **Performance Sweep fix**: the chosen optimizations (MTP included) were dropped after the first sweep dimension and missing from the saved result. On Qwen4 this cost ~30% generation speed
+    *   **New sweep tests**: KV cache type (`-ctk/-ctv`) and draft/MTP KV cache type (`-ctkd/-ctvd`), f16 / q8_0 / f8_e4m3; engram table in RAM vs disk (`-lzm`). Candidates that leave a GPU under your free-VRAM floor are rejected
+    *   **N-gram drafting in the sweep** (`--spec-type draft-mtp,ngram-mod`): no VRAM, and on Qwen4 rewriting a file goes from 117 to ~475 t/s. Kept when it is not slower
+    *   **Every resource used**: a sweep candidate as fast as the best that frees ≥512 MiB of VRAM wins (Qwen4: `-ub 512` frees ~0.9 / 0.4 GB at the same speed), `-ub` is tested before the KV types so they can use that memory, and with "Maximize context" the new **Phase 7** grows the context again with the VRAM the sweep freed
+    *   `-sm tensor` no longer crashes with a `-ts` set; f8_e4m3 KV is skipped for Qwen4 (llama.cpp refuses it after a full load)
+    *   **One 16 GB GPU**: the MoE sweep now also tests `--moe-cache-cpu-share` after picking the expert cache size, and skips cache sizes larger than the experts kept in RAM
+    *   `-dt/--defrag-thold` is dropped automatically (llama.cpp v1.0.0 deleted it and refused to start)
+    *   **Resource Guard** no longer counts buffers twice while a model loads, nor lazily read tables as RAM
+    *   **Slow drives no longer fool the Tuning Wizard**: a model that took minutes to load from a SATA SSD or HDD timed out and was read as "does not fit", so GPU layers were dropped. Loads are now watched for disk/CPU activity (up to 30 min) and each test's timeout starts after the model has loaded
+    *   `-sm tensor` is skipped in the sweep for architectures that do not support it
+    *   KV estimates for every cache type, including the new **FP8 `f8_e4m3`**
+    *   Fixed llama.cpp's fit suggestion for long-context models (`-c 0` changed meaning in v1.1.1)
+    *   11 new options in the parameter browser (`--moe-cache-cpu-share`, `--ple/--shard`, `--connect`, `--ui-agent`, `--tts-voice`...)
+    *   MTP heads shipped as a separate file are detected; the wizard tells you to add them with `-md`
+
+    > 🤖 All changes implemented by Claude Code (Claude Opus 5.5)
+
 *   10/19/2026 - **llama.cpp b11723 sync (v0.57)** — full notes in [docs/llama.cpp-b11723.md](docs/llama.cpp-b11723.md)
     *   **llama-server now listens on port 9931 by default** (8080 before llama.cpp v0.7.0). Models without `--port` opened the Web UI on the wrong port and every Tuning Wizard benchmark failed. The launcher now reads the default from your build and the real address from the server log
     *   **Resource Guard counts RAM again** — host buffers are now logged as `CPU_Mapped` / `CPU_REPACK`, which the old pattern did not match

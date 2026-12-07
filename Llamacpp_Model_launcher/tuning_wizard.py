@@ -31,8 +31,44 @@ class TuningWizard:
     MAX_REFINEMENT_RESUMES = 2
     MOE_CACHE_DIMENSION = 'MoE expert cache'
     MOE_CACHE_CANDIDATES_MIB = (512, 1024, 2048, 4096)
+    MOE_CACHE_CPU_SHARE_DIMENSION = 'MoE cache CPU share'
+    # Community sweep (Qwen4 Q8_0, RTX 5090, b12970): 0.25/0.5 were slower than 0, 1.0 was the fastest
+    MOE_CACHE_CPU_SHARE_CANDIDATES = ('0.5', '1.0')
+    LAZY_PLE_DIMENSION = 'Per-layer embeddings (-lzm)'
+    KV_CACHE_DIMENSION = 'KV cache type (-ctk/-ctv)'
+    DRAFT_KV_CACHE_DIMENSION = 'Draft KV cache type (-ctkd/-ctvd)'
+    NGRAM_DIMENSION = 'N-gram drafting (ngram-mod)'
+    SPECULATIVE_DIMENSION = 'Speculative decoding'
+    NGRAM_SPEC_TYPE = 'ngram-mod'
+    # KV types the sweep compares (filtered by the build's allowed values). 4/5-bit types are left out on purpose:
+    # the sweep ranks by speed at a fixed context, so it cannot see their quality cost, and their benefit is
+    # room for more context, which Phase 4 decides.
+    KV_SWEEP_TYPES = ('f16', 'q8_0', 'f8_e4m3')
+    # Architectures whose context creation refuses an FP8 KV cache, after the whole model has loaded
+    # (b12977: "FP8 cache is not supported for architecture 'qwen4exp'", ~3 min wasted per test on a SATA SSD)
+    _FP8_KV_UNSUPPORTED_ARCHS = {'qwen4exp'}
+    _DRAFT_KV_ALIAS_RESETS = {'--cache-type-k-draft': 'REMOVE', '--cache-type-v-draft': 'REMOVE',
+                              '--spec-draft-type-k': 'REMOVE', '--spec-draft-type-v': 'REMOVE'}
+    # KV cache size relative to f16, per cache type: bytes per element / 2, plus ~3% for block scales/padding
+    _KV_TYPE_FACTORS = {'f32': 2.0, 'f16': 1.0, 'bf16': 1.0, 'q8_0': 0.55, 'f8_e4m3': 0.52, 'q5_1': 0.39,
+                        'q5_0': 0.36, 'q4_1': 0.33, 'q4_0': 0.30, 'iq4_nl': 0.30}
+    # Default MTP draft depth per GGUF architecture. Qwen4 MTP acceptance falls fast with depth
+    # (~0.89 at 1, ~0.68 at 2, ~0.5 at 3): 2 is the fastest on most GPUs. The sweep still tests 1-5.
+    _MTP_DEFAULT_DEPTH = {'qwen4exp': '2'}
+    MTP_DEFAULT_DEPTH = '3'
+    # error_details types set by the launcher's load watchdog: the load hung, it did not run out of memory
+    LOAD_FAILURE_TYPES = ('load_stalled', 'load_timeout')
     # Dimensions whose candidates use more memory one after another: stop at the first OOM.
     _ASCENDING_MEMORY_DIMENSIONS = {MOE_CACHE_DIMENSION}
+    # Phase 4 binary search stops once the gap is under this share of the context (and under 1024 tokens never):
+    # every step is a full model load (minutes on a SATA SSD), so 1024-token precision at 128K cost ~3 extra loads.
+    CONTEXT_SEARCH_RESOLUTION = 0.05
+    # Share of the VRAM above the per-GPU floor that the Phase 4 context prediction spends (compute buffers
+    # grow a little with the context, and the KV estimate has some error)
+    CONTEXT_PREDICTION_SAFETY = 0.9
+    LAZY_PLE_KEYS = ('-lzm', '--lazy-mode')
+    # Load-mode keys the fast Phase 1/2 probes override (restored afterwards)
+    LOAD_MODE_KEYS = ('-lm', '--load-mode', '--no-mmap', '--mlock')
 
     def __init__(self, analysis_results, initial_params, host='127.0.0.1', port=None, llamacpp_dir=None):
         self.analysis = analysis_results
@@ -53,9 +89,79 @@ class TuningWizard:
         self.port = port or '8080'
         # Used to run llama-fit-params (fast, metadata-only memory estimates)
         self.llamacpp_dir = llamacpp_dir
+        # GGUF header facts (architecture, MTP, PLE, -sm tensor support); read at the start of the wizard
+        self.model_features = None
+        # KV cache types that failed in the sweep although they need no more memory than the current one
+        # (unsupported by this model): not offered again, e.g. for the draft / MTP KV cache
+        self._unsupported_kv_types = set()
+        # RAM (MiB) the current fit test does not use but the tuned configuration will: the per-layer embedding
+        # table that fit tests leave on disk (-lzm on). MainWindow's RAM guard keeps it free.
+        self.fit_test_ram_reserve_mib = 0.0
+        # The last load test that passed: its params, VRAM snapshot and estimated free RAM for the tuned -lzm
+        self._last_success_params = None
+        self._last_success_ram_free_gb = None
+
+    # --- FAST LOAD TESTS ---
+    def _lazy_ple_table_mib(self):
+        """Size (MiB) of a per-layer embedding table llama-server can leave on disk (-lzm on), or 0."""
+        features = self.model_features
+        if not (features and features.ple_lazy_capable and features.ple_bytes > 4 * 1024 ** 3):
+            return 0.0
+        if not self._server_supports('-lzm'):
+            return 0.0
+        return features.ple_bytes / 1024 ** 2
+
+    def _lazy_fit_overrides(self, params):
+        """
+        Editor overrides for a load test that only checks whether a configuration fits (Phases 1-4.5).
+        The per-layer embedding table (Qwen4 engram, Gemma 4 PLE) always lives in system RAM, never in VRAM, so
+        reading it lazily (-lzm on) does not change what the test measures. With '-lzm off' every load read the
+        whole 10.7 GB Qwen4 table from disk and kept it in RAM, which also evicted the model from the file cache.
+        Sets fit_test_ram_reserve_mib: the RAM the table will take in the tuned configuration.
+        """
+        self.fit_test_ram_reserve_mib = 0.0
+        table_mib = self._lazy_ple_table_mib()
+        if not table_mib:
+            return {}
+        effective = {**self.initial_params, **self.base_params, **params}
+        if str(self._get_param(effective, *self.LAZY_PLE_KEYS, default='auto')).lower() == 'on':
+            return {}
+        self.fit_test_ram_reserve_mib = table_mib
+        return {'-lzm': 'on', '--lazy-mode': 'REMOVE'}
+
+    def _probe_load_overrides(self):
+        """Phase 1/2 probes only read the load log: map the file instead of reading it (-ngl 1 put the whole
+        model in RAM) and leave the per-layer embedding table on disk."""
+        if self._server_supports('-lm'):
+            overrides = {'-lm': 'mmap', '--load-mode': 'REMOVE', '--no-mmap': 'REMOVE', '--mlock': 'REMOVE'}
+        else:
+            overrides = {'--no-mmap': 'REMOVE', '--mlock': 'REMOVE'}  # older builds map by default
+        if self._lazy_ple_table_mib():
+            overrides.update({'-lzm': 'on', '--lazy-mode': 'REMOVE'})
+        return overrides
+
+    def _editor_params(self, params):
+        """What the editor must hold to run params for real: the fit tests' -lzm override undone."""
+        resets = {key: self.initial_params.get(key, 'REMOVE') for key in self.LAZY_PLE_KEYS}
+        return {**resets, **self.base_params, **params}
+
+    def _record_successful_test(self, params, vram_info, result):
+        """Keeps the passing load test's params and telemetry (Phase 4 prediction, Phase 4.6 reuse)."""
+        self._last_success_params = dict(params)
+        if vram_info:
+            self.last_successful_vram_info = vram_info
+        ram_free = result.get('ram_free_gb')
+        if ram_free:
+            # The tuned configuration also holds the table the test left on disk
+            ram_free = ram_free - self.fit_test_ram_reserve_mib / 1024.0
+        self._last_success_ram_free_gb = ram_free or None
 
     def _calculate_dynamic_timeout(self, test_type='benchmark'):
-        """Calculates a dynamic timeout in milliseconds based on model size."""
+        """Calculates a step timeout in milliseconds based on model size.
+
+        The launcher starts this timeout once the model has finished loading. The load itself is
+        watched for disk/CPU activity (core/load_watchdog.py), so a slow drive no longer turns into
+        a false "did not fit"."""
         if test_type in ['metadata', 'probe']:
             return 60 * 1000
 
@@ -87,10 +193,16 @@ class TuningWizard:
         last_ts_vals = None  # Store previous split for midpoint calculation
         ping_pong_count = 0
         max_midpoint_refinements = 8
+        # Two GPUs: bracket of the primary's -ts share. A failure on the primary bounds it from above, one on the
+        # other GPU from below; once both are known the split is bisected. The step-and-midpoint logic below
+        # re-widened the gap with every size-based step and took up to 18 loads to give up on a context that
+        # fits on neither GPU.
+        primary_share_low, primary_share_high = None, None
 
         for attempt in range(max_retries):
             # 1. Update and Test
-            yield {'action': 'update_params', 'params': {**self.base_params, **current_params}}
+            fit_overrides = self._lazy_fit_overrides(current_params)
+            yield {'action': 'update_params', 'params': {**self.base_params, **current_params, **fit_overrides}}
             result = yield {'action': 'test_ngl_value', 'timeout_ms': timeout_ms}
 
             if result['success']:
@@ -105,8 +217,7 @@ class TuningWizard:
                         deficits = self._vram_floor_deficits(vram_info, split_gpus)
                 if not deficits:
                     # Capture VRAM telemetry for prediction logic
-                    if vram_info:
-                        self.last_successful_vram_info = vram_info
+                    self._record_successful_test(current_params, vram_info, result)
                     return {'success': True, 'params': current_params, 'reason': 'success', 'error_details': None}
 
                 failing_gpu = max(deficits, key=deficits.get)
@@ -123,6 +234,15 @@ class TuningWizard:
 
             if error_details.get('type') == 'resource_guard':
                 return {'success': False, 'params': current_params, 'reason': 'resource_guard',
+                        'error_details': error_details}
+
+            # The load stopped making progress (or ran past the launcher's limit). Not a VRAM verdict:
+            # rebalancing -ts would not help, so report it as-is.
+            if error_details.get('type') in self.LOAD_FAILURE_TYPES:
+                yield {'action': 'log',
+                       'message': "  > The model load stalled (slow or busy disk?). Counted as a failed test; "
+                                  "moving the model to a faster drive avoids this."}
+                return {'success': False, 'params': current_params, 'reason': 'load_stalled',
                         'error_details': error_details}
 
             failing_device = error_details.get('device_id', -1)
@@ -161,14 +281,50 @@ class TuningWizard:
                 else:
                     ts_step = 0.02
                 min_split = 0.005
-                # A missed VRAM floor has a known size: move enough of the model in one step
-                if error_details.get('type') == 'vram_floor' and error_details.get('size_mib'):
+                # A missed VRAM floor or a failed allocation has a known size: move at least that much of the
+                # model in one step. Each load can take minutes (Qwen4 from a SATA SSD: ~2.5 min), and a
+                # 1.2 GB OOM took 3 fixed 0.02 steps; ping-pong refinement corrects an overshoot.
+                if error_details.get('type') in ('vram_floor', 'oom') and error_details.get('size_mib'):
                     model_mib = self.analysis.get('model_size_gb', 0) * 1024
                     if model_mib > 0:
                         ts_step = min(0.15, max(ts_step, (error_details['size_mib'] + 128) / model_mib))
 
                 # Step 1: Diagnostic logging — log -ts values and OOM device every attempt
                 yield {'action': 'log', 'message': f"  > [TS diag] Attempt {attempt+1}: -ts={current_params['-ts']}, OOM device=CUDA{failing_device} (-ts position {failing_idx})", }
+
+                if len(ts_vals) == 2:
+                    total = sum(ts_vals)
+                    share = ts_vals[primary_idx]
+                    if failing_idx == primary_idx:
+                        primary_share_high = share if primary_share_high is None else min(primary_share_high, share)
+                    else:
+                        primary_share_low = share if primary_share_low is None else max(primary_share_low, share)
+                    if primary_share_low is not None and primary_share_high is not None:
+                        if primary_share_high - primary_share_low < 2 * min_split:
+                            yield {'action': 'log', 'message': f"  > Both GPUs fail between -ts shares "
+                                                               f"{primary_share_low:.3f} and {primary_share_high:.3f} "
+                                                               f"for the primary: saturation reached."}
+                            return {'success': False, 'params': current_params, 'reason': 'saturation',
+                                    'error_details': error_details}
+                        new_share = (primary_share_low + primary_share_high) / 2
+                        yield {'action': 'log', 'message': f"  > Bisecting the split: primary share {new_share:.3f} "
+                                                           f"(between {primary_share_low:.3f} and "
+                                                           f"{primary_share_high:.3f})."}
+                    elif failing_idx == primary_idx:
+                        new_share = max(min_split, share - ts_step)
+                        yield {'action': 'log', 'message': f"  > Primary OOM. Shifting {share - new_share:.3f} load "
+                                                           f"to Secondary."}
+                    else:
+                        new_share = min(total - min_split, share + ts_step)
+                        yield {'action': 'log', 'message': f"  > Device CUDA{failing_device} OOM. Shifting "
+                                                           f"{new_share - share:.3f} load to Primary "
+                                                           f"(CUDA{self.primary_gpu_id})."}
+                    if abs(new_share - share) < 0.0005:
+                        return {'success': False, 'params': current_params, 'reason': 'ts_limit_reached',
+                                'error_details': error_details}
+                    ts_vals[primary_idx], ts_vals[sec_idx] = new_share, total - new_share
+                    current_params['-ts'] = ",".join(f"{x:.3f}" for x in ts_vals)
+                    continue
 
                 adjusted = False
 
@@ -273,20 +429,51 @@ class TuningWizard:
         # --- GGUF metadata (instant, no server launch) ---
         model_path_raw = self.initial_params.get('-m', self.initial_params.get('--model', ''))
         features = get_model_features(model_path_raw) if model_path_raw else None
+        self.model_features = features
         self.analysis['model_has_mtp'] = bool(features and features.has_mtp)
         self.analysis['model_is_moe'] = bool(features and features.is_moe)
         if features and features.is_valid:
+            self.analysis['model_gguf_arch'] = features.architecture
             yield {'action': 'log', 'message': f"> GGUF: architecture '{features.architecture}', "
                                                f"{features.block_count} blocks, "
                                                f"{features.expert_count or 'no'} experts, "
                                                f"MTP layers: {features.mtp_layers}"}
+            if features.mtp_in_sidecar and not self._get_param(self.initial_params, '-md', '--model-draft'):
+                yield {'action': 'log', 'message': "> Model declares MTP layers, but this GGUF does not contain them "
+                                                   "(MTP head shipped as a separate sidecar file). Add the sidecar "
+                                                   "with -md to enable MTP speculative decoding."}
+
+        # Per-layer embedding tables (Qwen4 "engram", Gemma 4 PLE) live in the CPU, never in VRAM. Above 4 GiB,
+        # '-lzm on' reads their rows from disk on every token and keeps them out of RAM; '-lzm off' keeps them
+        # resident. Lazy reads cost speed unless the file is on a fast NVMe drive (Qwen4 UD-Q4_K_XL from a SATA
+        # SSD, 2x RTX 5060 Ti, 90 controlled llama-bench pairs: -37% prompt processing, -7% generation), so
+        # the table stays resident when RAM allows it and is read lazily only when it does not.
+        if features and features.ple_lazy_capable:
+            ple_gib = features.ple_bytes / 1024 ** 3
+            current_lazy = self._get_param(self.initial_params, '-lzm', '--lazy-mode')
+            if current_lazy in (None, 'auto') and ple_gib > 4 and self._server_supports('-lzm'):
+                if self._ple_fits_in_ram(ple_gib):
+                    proposed_optimizations.append(
+                        {'id': 'lazy_ple', 'label': f'Keep the {ple_gib:.1f} GB per-layer embedding table in RAM '
+                                                    f'(-lzm off, faster than reading it from disk)',
+                         'checked': True, 'params': {'-lzm': 'off', '--lazy-mode': 'REMOVE'}})
+                else:
+                    proposed_optimizations.append(
+                        {'id': 'lazy_ple', 'label': f'Read the {ple_gib:.1f} GB per-layer embedding table from disk '
+                                                    f'on demand (-lzm on, not enough free RAM to keep it)',
+                         'checked': True, 'params': {'-lzm': 'on', '--lazy-mode': 'REMOVE'}})
+            elif current_lazy == 'off':
+                yield {'action': 'log', 'message': f"> Note: --lazy-mode off keeps the {ple_gib:.1f} GB per-layer "
+                                                   f"embedding table resident in system RAM."}
+
         has_spec_type = '--spec-type' in self.initial_params
         if self.analysis['model_has_mtp'] and not has_spec_type and not (
                 '-md' in self.initial_params or '--model-draft' in self.initial_params):
+            depth = self._mtp_default_depth()
             yield {'action': 'log', 'message': "> Model has Multi-Token-Prediction layers. Proposing MTP speculative decoding."}
             proposed_optimizations.append(
-                {'id': 'mtp', 'label': 'Enable MTP Speculative Decoding (--spec-type draft-mtp, 3 tokens)',
-                 'checked': True, 'params': {'--spec-type': 'draft-mtp', '--spec-draft-n-max': '3'}})
+                {'id': 'mtp', 'label': f'Enable MTP Speculative Decoding (--spec-type draft-mtp, {depth} tokens)',
+                 'checked': True, 'params': {'--spec-type': 'draft-mtp', '--spec-draft-n-max': depth}})
 
         # Check for gpt-oss and VRAM fit
         model_path = self.initial_params.get('-m', self.initial_params.get('--model', '')).lower()
@@ -307,7 +494,12 @@ class TuningWizard:
             proposed_optimizations.extend(self._draft_model_optimizations())
 
         yield {'action': 'log', 'message': "\n[PHASE 1] Extracting Model Metadata..."}
-        extraction_params = {'--no-warmup': None, '-ngl': '1', '-c': '4096', '-lv': '4'}
+        # -fit off: the probe sets -ngl/-c itself, and the fit pass would add seconds plus extra
+        # "n_layer=" / memory-breakdown log lines that are not the model's own.
+        # Mapped, with the per-layer embedding table left on disk: the probe only reads the load log, and with
+        # '-lm none' it copied the whole model into RAM first (minutes from a SATA SSD).
+        extraction_params = {'--no-warmup': None, '-ngl': '1', '-c': '4096', '-lv': '4', '-fit': 'off',
+                             **self._probe_load_overrides()}
         yield {'action': 'update_params', 'params': extraction_params}
 
         metadata_timeout = self._calculate_dynamic_timeout('metadata')
@@ -374,7 +566,8 @@ class TuningWizard:
             probe_ngl = self._calculate_safe_probe_ngl()
             # Force f16 to get a clean baseline for the dynamic UI logic. -np 1 keeps the KV
             # layout deterministic now that llama-server defaults to an automatic slot count.
-            params_probe = {'-ngl': probe_ngl, '-c': '4096', '-ctk': 'f16', '-ctv': 'f16', '-lv': '4', '-np': '1'}
+            params_probe = {'-ngl': probe_ngl, '-c': '4096', '-ctk': 'f16', '-ctv': 'f16', '-lv': '4', '-np': '1',
+                            '-fit': 'off', **self._probe_load_overrides()}
             yield {'action': 'update_params', 'params': params_probe}
             timeout = self._calculate_dynamic_timeout('probe')
             yield {'action': 'probe_kv_stats', 'timeout_ms': timeout}
@@ -438,8 +631,7 @@ class TuningWizard:
 
         if kv_mb_per_token > 0:
             # Determine cost based on selected optimization
-            is_q8 = self.base_params.get('-ctk') == 'q8_0'
-            current_kv_cost = kv_mb_per_token * (0.55 if is_q8 else 1.0)
+            current_kv_cost = kv_mb_per_token * self._kv_cost_factor(self.base_params)
 
             # --- REVISED BUFFER LOGIC ---
             SAFETY_BUFFER_GB = 0.1
@@ -526,13 +718,20 @@ class TuningWizard:
         if user_choices.get('ensure_safe_overhead', True):
             yield {'action': 'log', 'message': "\n[PHASE 4.6] Analyzing System Resource Overhead..."}
 
-            # 1. Load the "Best" config so far
-            yield {'action': 'update_params', 'params': {**self.base_params, **final_params}}
-
-            # 2. Measure Live Resources
-            # Use dynamic timeout because we now run inference for the probe
-            probe_timeout = self._calculate_dynamic_timeout('ngl_test')
-            live_stats = yield {'action': 'measure_live_resources', 'timeout_ms': probe_timeout}
+            # 1. The last load test that passed already ran this exact configuration (same telemetry, taken
+            #    after an inference at idle): reuse it instead of loading the model once more.
+            if (self._last_success_params == final_params and getattr(self, 'last_successful_vram_info', None)
+                    and self._last_success_ram_free_gb):
+                yield {'action': 'log', 'message': "> Reusing the measurements of the last passing load test "
+                                                   "(same configuration)."}
+                live_stats = {'success': True, 'vram': self.last_successful_vram_info,
+                              'ram_free_gb': self._last_success_ram_free_gb}
+            else:
+                # 2. Load the "Best" config so far and measure live resources
+                # Use dynamic timeout because we now run inference for the probe
+                yield {'action': 'update_params', 'params': self._editor_params(final_params)}
+                probe_timeout = self._calculate_dynamic_timeout('ngl_test')
+                live_stats = yield {'action': 'measure_live_resources', 'timeout_ms': probe_timeout}
 
             if live_stats.get('success'):
                 # Safety floors (user requirements). The VRAM floor applies to EACH GPU, not to their sum.
@@ -540,8 +739,7 @@ class TuningWizard:
                 ram_floor_gb = self.ram_floor_mb / 1024.0
 
                 kv_cost = self.analysis.get('kv_mb_per_token', 0.0)
-                is_q8 = final_params.get('-ctk') == 'q8_0'
-                effective_kv_cost = kv_cost * (0.55 if is_q8 else 1.0)
+                effective_kv_cost = kv_cost * self._kv_cost_factor(self.base_params, final_params)
 
                 strategy = user_choices.get('offload_strategy', 'single_gpu')
                 primary_id = self.primary_gpu_id
@@ -692,10 +890,14 @@ class TuningWizard:
 
         sweep_choices = user_choices.get('sweep') or {}
         if sweep_choices.get('enabled'):
+            sweep_baseline = benchmark_result
             final_params, benchmark_result = yield from self._run_performance_sweep(
                 final_params, benchmark_result, sweep_choices, strategy)
+            if user_choices.get('maximize_context'):
+                final_params, benchmark_result = yield from self._regrow_context_after_sweep(
+                    final_params, sweep_baseline, benchmark_result, strategy, user_choices.get('target_context', 0))
             # Leave the editor on the winning configuration before it is snapshotted.
-            yield {'action': 'update_params', 'params': {**self.base_params, **final_params}}
+            yield {'action': 'update_params', 'params': self._editor_params(final_params)}
 
         yield {'action': 'log', 'message': "\n" + "=" * 27 + " Tuning Complete " + "=" * 28}
         yield {'action': 'log', 'message': f"Best Performance Found: {self._format_result(benchmark_result)}"}
@@ -704,7 +906,7 @@ class TuningWizard:
 
     # Keys the Phase 1/2 probes overwrite in the editor. -lv stays at 4 while tuning (the wizard parses
     # the detailed log); MainWindow reverts it to the user's value when saving.
-    _PROBE_KEYS = ('-c', '-ngl', '-np', '-ctk', '-ctv', '--no-warmup')
+    _PROBE_KEYS = ('-c', '-ngl', '-np', '-ctk', '-ctv', '--no-warmup', '-fit') + LOAD_MODE_KEYS + LAZY_PLE_KEYS
 
     def _user_context_size(self):
         """The user's own -c (None when unset or 0 = model default)."""
@@ -806,23 +1008,59 @@ class TuningWizard:
         else:
             return (yield from self._tune_dense_multi_cpu(user_choices))
 
-    def _tune_context_size_adaptive(self, base_offload_params, strategy, target_limit):
+    def _tune_context_size_adaptive(self, base_offload_params, strategy, target_limit, start_ctx=4096,
+                                    back_fill=True, predict=True):
+        """
+        Doubling + binary search for the largest context that loads, from start_ctx (a context already known
+        to work) up to target_limit. back_fill=False skips Phase 4.5 (-ncmoe / -ts back-fill), for a second
+        pass that only spends VRAM the performance sweep freed.
+
+        predict: when the last passing load test ran this configuration, its free VRAM and the KV cost per
+        token give the context that fits; the search goes there in one step instead of doubling from 4096
+        (Qwen4: 128K of q8_0 KV is ~1.7 GB, so 8K, 16K and 32K were five full loads that could not fail).
+        """
         self._refinement_resumes = 0
         yield {'action': 'log',
                'message': f"> Starting Bottom-Up Context Search (Doubling Strategy). Target: {target_limit}"}
 
-        # 1. Establish Baseline (Skip re-testing 4096)
-        current_ctx = 4096
+        # 1. Establish Baseline (Skip re-testing the known-good start)
+        current_ctx = max(4096, int(start_ctx or 4096))
         best_known_params = base_offload_params.copy()
         best_known_params['-c'] = str(current_ctx)
         timeout = self._calculate_dynamic_timeout('ngl_test')
         strategy_allows_cpu = strategy == 'multi_cpu'
+        last_step_tokens = None  # context added by the last successful step (KV cost self-correction)
+        # Smallest context that failed in this search. The prediction only sees free VRAM after a short request;
+        # Qwen4 at 135K loaded and then crashed on the first request, and resuming from 131K went back to a
+        # predicted 170K (a 158K had already failed) for another round of failing loads.
+        lowest_failed_ctx = None
 
         # 2. Doubling Loop
         while current_ctx < target_limit:
             next_ctx = current_ctx * 2
+            predicted = self._predicted_context_cap(best_known_params, current_ctx, strategy) if predict else None
+            if predicted is not None:
+                if strategy_allows_cpu:
+                    # Beyond the prediction, layers move to RAM: only use it to skip doubling steps
+                    next_ctx = max(next_ctx, predicted)
+                elif predicted < current_ctx + 1024:
+                    yield {'action': 'log', 'message': f"  > Predicted: no VRAM left above the floor for more than "
+                                                       f"{current_ctx} tokens. Stopping search."}
+                    break
+                else:
+                    next_ctx = predicted
+                if next_ctx != current_ctx * 2:
+                    yield {'action': 'log', 'message': f"  > Prediction from the last load's free VRAM: about "
+                                                       f"{predicted} tokens fit."}
             if next_ctx > target_limit: next_ctx = target_limit
             if (next_ctx - current_ctx) < 1024 and next_ctx != target_limit: next_ctx = target_limit
+            if lowest_failed_ctx is not None and next_ctx >= lowest_failed_ctx:
+                gap = lowest_failed_ctx - current_ctx
+                if gap < max(1024, int(lowest_failed_ctx * self.CONTEXT_SEARCH_RESOLUTION)):
+                    yield {'action': 'log', 'message': f"  > {lowest_failed_ctx} already failed and {current_ctx} is "
+                                                       f"within the search resolution of it. Stopping search."}
+                    break
+                next_ctx = (current_ctx + lowest_failed_ctx) // 2 // 512 * 512
 
             yield {'action': 'log', 'message': f"> Testing context size: {next_ctx}"}
             temp_params = best_known_params.copy()
@@ -830,7 +1068,8 @@ class TuningWizard:
 
             # --- Predictive Adjustment & Self-Correction ---
             layers_to_evict = 0 # Initialize for scope safety
-            if strategy_allows_cpu:
+            # Layers only move to RAM when the measured free VRAM cannot hold the step
+            if strategy_allows_cpu and not (predicted is not None and predicted >= next_ctx):
                 # SELF-CORRECTION: Update Cost Estimate based on actual telemetry
                 if hasattr(self, 'last_successful_vram_info') and hasattr(self, 'prev_step_vram_info'):
                      p_id = self.primary_gpu_id
@@ -858,7 +1097,7 @@ class TuningWizard:
                          # But 'recovered_mib' adds back what we moved, revealing the true cost.
                          real_consumption_mib = vram_delta_mib + recovered_mib
 
-                         token_delta = current_ctx - (current_ctx // 2)
+                         token_delta = last_step_tokens or (current_ctx - (current_ctx // 2))
 
                          if real_consumption_mib > 0 and token_delta > 0:
                              measured_cost = real_consumption_mib / token_delta
@@ -878,8 +1117,7 @@ class TuningWizard:
                     self.prev_step_vram_info = self.last_successful_vram_info
 
                 kv_mb = self.analysis.get('kv_mb_per_token', 0.0)
-                is_q8 = temp_params.get('-ctk') == 'q8_0'
-                effective_kv_cost = kv_mb * (0.55 if is_q8 else 1.0)
+                effective_kv_cost = kv_mb * self._kv_cost_factor(self.base_params, temp_params)
 
                 if effective_kv_cost > 0:
                     added_tokens = next_ctx - current_ctx
@@ -977,6 +1215,7 @@ class TuningWizard:
                         should_stop_early = True
 
                 best_known_params = temp_params.copy()
+                last_step_tokens = next_ctx - current_ctx
                 current_ctx = next_ctx
 
                 if should_stop_early:
@@ -988,6 +1227,7 @@ class TuningWizard:
                 if current_ctx == target_limit: break
             else:
                 yield {'action': 'log', 'message': "  > Doubling failed. Switching to Binary Search Refinement."}
+                lowest_failed_ctx = min(lowest_failed_ctx or next_ctx, next_ctx)
 
                 # Seed the refinement search from the most-converged split the failed
                 # doubling attempt already found, instead of the stale baseline split.
@@ -995,7 +1235,8 @@ class TuningWizard:
 
                 # --- Binary Search Refinement ---
                 low_ctx, high_ctx = current_ctx, next_ctx
-                while (high_ctx - low_ctx) >= 1024:
+                # Each step is a full model load: stop within CONTEXT_SEARCH_RESOLUTION of the limit
+                while (high_ctx - low_ctx) >= max(1024, int(high_ctx * self.CONTEXT_SEARCH_RESOLUTION)):
                     mid_ctx = (low_ctx + high_ctx) // 2
                     mid_ctx = (mid_ctx // 512) * 512
                     if mid_ctx <= low_ctx: break
@@ -1027,6 +1268,7 @@ class TuningWizard:
                     else:
                         yield {'action': 'log', 'message': "  > Failed. Searching lower..."}
                         high_ctx = mid_ctx
+                        lowest_failed_ctx = min(lowest_failed_ctx, mid_ctx)
 
                 # Step 4: After binary search converges, don't unconditionally break
                 # Set current_ctx to the best known value and check if there's still surplus
@@ -1053,10 +1295,13 @@ class TuningWizard:
                     yield {'action': 'log', 'message': f"  > Refinement complete. Surplus detected — resuming doubling from {current_ctx}."}
                     continue
 
+        if not back_fill:
+            return best_known_params
+
         # --- PHASE 4.5: VRAM Back-Fill ---
         # MoE (multi_cpu): reduce -ncmoe to move layers back to GPU
         if strategy_allows_cpu and '-ncmoe' in best_known_params and int(best_known_params.get('-ncmoe', 0)) > 0:
-            yield {'action': 'log', 'message': "\\n[PHASE 4.5] Optimizing VRAM usage (Back-Fill)..."}
+            yield {'action': 'log', 'message': "\n[PHASE 4.5] Optimizing VRAM usage (Back-Fill)..."}
             while int(best_known_params['-ncmoe']) > 0:
                 target_ncmoe = int(best_known_params['-ncmoe']) - 1
                 yield {'action': 'log',
@@ -1076,7 +1321,7 @@ class TuningWizard:
 
         # Step 7: multi_vram Back-Fill — fine-tune -ts at final context to squeeze leftover headroom
         if strategy == 'multi_vram' and '-ts' in best_known_params:
-            yield {'action': 'log', 'message': "\\n[PHASE 4.5] Optimizing VRAM usage (TS Back-Fill)..."}
+            yield {'action': 'log', 'message': "\n[PHASE 4.5] Optimizing VRAM usage (TS Back-Fill)..."}
             ts_vals = [float(x) for x in best_known_params['-ts'].split(',')]
             if len(ts_vals) >= 2:
                 primary_idx = self._ts_pos(self.primary_gpu_id)
@@ -1097,7 +1342,10 @@ class TuningWizard:
                         temp_params['-ts'] = temp_ts
                         yield {'action': 'log', 'message': f"> TS Back-Fill: Testing split {temp_ts}..."}
 
-                        result = yield from self._run_test_with_ts_balancing(temp_params, timeout, max_retries=20)
+                        # One load per split: with balancing retries a split that misses the floor was moved
+                        # back to the known-good one, counted as a success, and the loop ran all 10 steps
+                        # (~20 loads) without changing anything.
+                        result = yield from self._run_test_with_ts_balancing(temp_params, timeout, max_retries=1)
                         if result['success']:
                             best_known_params = result['params'].copy()
                             yield {'action': 'log', 'message': "  > Success. Keeping optimized split."}
@@ -1120,8 +1368,7 @@ class TuningWizard:
         yield {'action': 'log', 'message': f'> Using "Primary-First" tensor split: {initial_ts_string}'}
 
         base_kv_cost = self.analysis.get('kv_mb_per_token', 0.0)
-        is_q8 = self.base_params.get('-ctk') == 'q8_0'
-        kv_mb_per_token = base_kv_cost * (0.55 if is_q8 else 1.0)
+        kv_mb_per_token = base_kv_cost * self._kv_cost_factor(self.base_params)
         timeout = self._calculate_dynamic_timeout('ngl_test')
 
         # Track definitively failed configurations to avoid redundancy during climbs
@@ -1298,16 +1545,20 @@ class TuningWizard:
         if user_choices and user_choices.get('maximize_context'):
             yield {'action': 'log', 'message': "> Maximize Context enabled: Tuning offload at baseline (4096) first."}
 
-        # Stage 1: Coarse search
-        yield {'action': 'update_params', 'params': {**self.base_params, '-ngl': '99', '-ts': 'REMOVE', **ctx_param}}
+        # Stage 1: Coarse search (llama.cpp's default split, no -ts). Fit tests leave a per-layer embedding table
+        # on disk (_lazy_fit_overrides).
         crossover_ncmoe = -1
         timeout = self._calculate_dynamic_timeout('ngl_test')
 
+        def run_coarse_test(ncmoe):
+            params = {'-ngl': '99', '-ncmoe': str(ncmoe), **ctx_param}
+            yield {'action': 'update_params', 'params': {**self.base_params, '-ts': 'REMOVE', **params,
+                                                         **self._lazy_fit_overrides(params)}}
+            return (yield {'action': 'test_ngl_value', 'timeout_ms': timeout})
+
         for ncmoe_to_test in list(range(0, total_layers, 5)) + [total_layers - 1]:
             yield {'action': 'log', 'message': f"> Coarse Test: -ncmoe {ncmoe_to_test}"}
-            yield {'action': 'update_params', 'params': {'-ncmoe': str(ncmoe_to_test)}}
-
-            result = yield {'action': 'test_ngl_value', 'timeout_ms': timeout}
+            result = yield from run_coarse_test(ncmoe_to_test)
             if result['success']:
                 crossover_ncmoe = ncmoe_to_test
                 yield {'action': 'log', 'message': f"  > SUCCESS."}
@@ -1319,16 +1570,15 @@ class TuningWizard:
                 new_ctx = max(512, int(ctx_param.get('-c', 4096)) - 2048)
                 ctx_param['-c'] = str(new_ctx)
                 yield {'action': 'log', 'message': f"  > FAILURE: RAM. Reducing context to {new_ctx} and retrying."}
-                yield {'action': 'update_params',
-                       'params': {**self.base_params, '-ngl': '99', '-ts': 'REMOVE', **ctx_param,
-                                  '-ncmoe': str(ncmoe_to_test)}}
-                result = yield {'action': 'test_ngl_value', 'timeout_ms': timeout}
+                result = yield from run_coarse_test(ncmoe_to_test)
                 if result['success']:
                     crossover_ncmoe = ncmoe_to_test
                     yield {'action': 'log', 'message': f"  > SUCCESS (Reduced Context)."}
                     break
 
-            if error_details and error_details.get('device_id') != self.primary_gpu_id:
+            if (error_details and error_details.get('type') not in self.LOAD_FAILURE_TYPES
+                    and error_details.get('device_id', -1) != -1
+                    and error_details.get('device_id') != self.primary_gpu_id):
                 crossover_ncmoe = ncmoe_to_test
                 yield {'action': 'log',
                        'message': f"  > Crossover found. GPU {error_details['device_id']} is bottleneck."}
@@ -1431,13 +1681,14 @@ class TuningWizard:
         except (ValueError, TypeError):
             final_benchmark_params['-c'] = '4096'
             yield {'action': 'log', 'message': "> Forcing benchmark context to 4096 for stability."}
-        yield {'action': 'update_params', 'params': {**self.base_params, **final_benchmark_params}}
+        yield {'action': 'update_params', 'params': self._editor_params(final_benchmark_params)}
         timeout = self._calculate_dynamic_timeout('benchmark')
         benchmark_result = yield {'action': 'load_and_benchmark', 'timeout_ms': timeout, 'label': label}
         if benchmark_result['success']:
             result = {'success': True, 'tps': benchmark_result.get('avg_tps', 0.0),
                       'pp_tps': benchmark_result.get('pp_tps', 0.0),
-                      'draft_acceptance': benchmark_result.get('draft_acceptance')}
+                      'draft_acceptance': benchmark_result.get('draft_acceptance'),
+                      'vram': benchmark_result.get('vram')}
             yield {'action': 'log', 'message': f"> Benchmark: {self._format_result(result)}"}
             return result
         else:
@@ -1451,6 +1702,36 @@ class TuningWizard:
             if alias in params and params[alias] != 'REMOVE':
                 return params[alias]
         return default
+
+    # Free RAM (GiB) kept beyond a resident per-layer embedding table: room for CPU-side experts, the OS and apps
+    PLE_RESIDENT_RAM_MARGIN_GB = 8.0
+
+    def _ple_fits_in_ram(self, ple_gib):
+        """Whether a per-layer embedding table of ple_gib GiB can stay resident (unknown RAM counts as no)."""
+        try:
+            free_gb = float(self.analysis.get('ram', {}).get('free_gb') or 0)
+        except (TypeError, ValueError):
+            return False
+        return free_gb >= ple_gib + self.PLE_RESIDENT_RAM_MARGIN_GB
+
+    def _mtp_default_depth(self):
+        arch = self.model_features.architecture if self.model_features else ''
+        return self._MTP_DEFAULT_DEPTH.get(arch, self.MTP_DEFAULT_DEPTH)
+
+    def _supports_tensor_split_mode(self):
+        """'-sm tensor' is refused for some architectures and for Hadamard-folded GGUFs (llama.cpp v1.1.1)."""
+        return self.model_features is None or not self.model_features.is_valid or self.model_features.supports_sm_tensor
+
+    def _kv_cost_factor(self, *param_sets):
+        """KV cache size relative to f16 for the effective -ctk/-ctv (user's command, then each set in order)."""
+        side_of = {'-ctk': 'k', '--cache-type-k': 'k', '-ctv': 'v', '--cache-type-v': 'v'}
+        merged = {'k': 'f16', 'v': 'f16'}
+        for params in (self.initial_params,) + param_sets:
+            for key, value in (params or {}).items():
+                if key in side_of:
+                    # A later set overrides an earlier one whatever alias it uses; 'REMOVE' means the f16 default
+                    merged[side_of[key]] = 'f16' if value in (None, 'REMOVE') else str(value).lower()
+        return (self._KV_TYPE_FACTORS.get(merged['k'], 1.0) + self._KV_TYPE_FACTORS.get(merged['v'], 1.0)) / 2.0
 
     def _sweep_score(self, result, metric):
         tg, pp = result.get('tps', 0.0), result.get('pp_tps', 0.0)
@@ -1485,35 +1766,74 @@ class TuningWizard:
         # 1. Split mode: 'tensor' runs both GPUs in parallel instead of pipelining layers
         current_sm = self._get_param(params, '-sm', '--split-mode', default='layer')
         if sweep.get('split_mode') and len(gpus) > 1 and current_sm != 'none':
-            dims.append(('Split mode', [(f'-sm {m}', {'-sm': m, '--split-mode': 'REMOVE'})
-                                        for m in ('layer', 'tensor') if m != current_sm]))
+            modes = ('layer', 'tensor') if self._supports_tensor_split_mode() else ('layer',)
+            # '-sm tensor' ignores the layer balance found by the -ts search: with the tuned
+            # '-ts 0.532,0.468' llama.cpp b12977 tried to put 17.2 GB of Qwen4 on one 16 GB GPU and aborted
+            # (cudaMalloc out of memory, GGML_ASSERT in ggml-backend-meta.cpp), while without -ts it loads
+            # with an even split. Tensor candidates therefore drop -ts.
+            tensor_reset = {'-ts': 'REMOVE', '--tensor-split': 'REMOVE'}
+            candidates = [(f'-sm {m}', {'-sm': m, '--split-mode': 'REMOVE', **(tensor_reset if m == 'tensor' else {})})
+                          for m in modes if m != current_sm]
+            # '-sm tensor' splits the weights evenly, so the vision encoder on the main GPU is often what makes it
+            # miss VRAM at the tuned context. Moving the encoder to the CPU (~4 s per image) keeps the fastest
+            # multi-GPU mode: Qwen4 on 2x RTX 5060 Ti decodes 18% faster with -sm tensor than with -sm layer.
+            if 'tensor' in modes and current_sm != 'tensor' and self._mmproj_on_gpu(params):
+                candidates.append(('-sm tensor, vision encoder on CPU',
+                                   {'-sm': 'tensor', '--split-mode': 'REMOVE', '--no-mmproj-offload': None,
+                                    '--mmproj-offload': 'REMOVE', **tensor_reset}))
+            dims.append(('Split mode', candidates))
 
         # 2. Speculative decoding depth (MTP head or draft model)
+        draft = self._get_param(params, '-md', '--model-draft') or \
+            self.initial_params.get('-md', self.initial_params.get('--model-draft'))
+        current_types = self._spec_types(params)
         if sweep.get('speculative'):
-            draft = self._get_param(params, '-md', '--model-draft') or \
-                    self.initial_params.get('-md', self.initial_params.get('--model-draft'))
             spec_keys = {'--spec-type': 'REMOVE', '--spec-draft-n-max': 'REMOVE',
                          '--draft': 'REMOVE', '--draft-max': 'REMOVE'}
             current_n = self._get_param(params, '--spec-draft-n-max', default=None)
-            current_type = self._get_param(params, '--spec-type', default=None)
+            # n-gram drafting (dimension 2a) is kept while the depth of the model-based drafter changes
+            ngram_types = [t for t in current_types if not t.startswith('draft-')]
             candidates = []
             if draft:
-                spec_type = current_type or self.spec_type_for_draft(draft)
+                drafter = next((t for t in current_types if t.startswith('draft-')), None) \
+                    or self.spec_type_for_draft(draft)
+                spec_type = ','.join([drafter] + ngram_types)
                 for n in (2, 4, 6, 8, 12):
                     if str(n) != str(current_n):
                         candidates.append((f'{spec_type} n-max {n}',
                                            {**spec_keys, '--spec-type': spec_type, '--spec-draft-n-max': str(n)}))
             elif self.analysis.get('model_has_mtp'):
-                if current_type:
+                spec_type = ','.join(['draft-mtp'] + ngram_types)
+                if current_types:
                     candidates.append(('speculative off', dict(spec_keys)))
                 for n in (1, 2, 3, 4, 5):
-                    if not (current_type == 'draft-mtp' and str(n) == str(current_n or 3)):
-                        candidates.append((f'draft-mtp n-max {n}',
-                                           {**spec_keys, '--spec-type': 'draft-mtp', '--spec-draft-n-max': str(n)}))
+                    if not ('draft-mtp' in current_types and str(n) == str(current_n or self._mtp_default_depth())):
+                        candidates.append((f'{spec_type} n-max {n}',
+                                           {**spec_keys, '--spec-type': spec_type, '--spec-draft-n-max': str(n)}))
             if candidates:
-                dims.append(('Speculative decoding', candidates))
+                dims.append((self.SPECULATIVE_DIMENSION, candidates))
 
-        # 3. Micro-batch size: mostly affects prompt processing speed
+        # 2a. N-gram drafting (--spec-type ...,ngram-mod): drafts tokens copied from the context, so answers that
+        #     repeat the prompt (code edits, rewrites, tables built from given data, JSON) decode much faster. It
+        #     needs no model and no VRAM, and runs on top of the MTP head / draft model. Qwen4 on 2x RTX 5060 Ti:
+        #     rewriting a 6 KB file 117 -> 475 t/s; the wizard benchmark 110 -> 111 (145 in one run, when the
+        #     answer copied the prompt's table). Kept when not slower (see _run_performance_sweep). Built from the
+        #     winner of dimension 2, so it adds n-gram drafting to the best depth.
+        if sweep.get('speculative') and self._spec_type_supported(self.NGRAM_SPEC_TYPE):
+            if self.NGRAM_SPEC_TYPE in current_types:
+                rest = [t for t in current_types if t != self.NGRAM_SPEC_TYPE]
+                candidate = ('n-gram drafting off',
+                             {'--spec-type': ','.join(rest) if rest else 'REMOVE'})
+            else:
+                base_types = current_types or ([self.spec_type_for_draft(draft)] if draft else [])
+                new_type = ','.join(base_types + [self.NGRAM_SPEC_TYPE])
+                candidate = (f'--spec-type {new_type}', {'--spec-type': new_type})
+            dims.append((self.NGRAM_DIMENSION, [candidate]))
+
+        # 3. Micro-batch size: mostly affects prompt processing speed. Tested before the KV cache types: its
+        #    compute buffer is the largest VRAM change in the sweep (Qwen4 fully in VRAM, -ub 1024 -> 512: 0.5-1 GB
+        #    freed per GPU at the same speed), and a KV type that needs more memory can use it. Equal speed keeps
+        #    the current value (SWEEP_MIN_GAIN); Phase 7 turns freed VRAM into context when asked to maximize it.
         if sweep.get('ubatch'):
             current_ub = str(self._get_param(params, '-ub', '--ubatch-size', default='512'))
             try:
@@ -1524,6 +1844,28 @@ class TuningWizard:
                 (f'-ub {ub}', {'-ub': str(ub), '--ubatch-size': 'REMOVE', '--batch-size': 'REMOVE',
                                '-b': str(max(current_b, ub))})
                 for ub in (256, 512, 1024, 2048) if str(ub) != current_ub]))
+
+        # 2b. KV cache type of the model (-ctk/-ctv): changes attention speed and KV memory at the tuned context.
+        #     f16 needs about twice the memory of q8_0; candidates that miss VRAM or the per-GPU floor are dropped.
+        if sweep.get('kv_cache'):
+            kv_types = self._kv_sweep_types()
+            k = str(self._get_param(params, '-ctk', '--cache-type-k', default='f16')).lower()
+            v = str(self._get_param(params, '-ctv', '--cache-type-v', default='f16')).lower()
+            dims.append((self.KV_CACHE_DIMENSION, [
+                (f'-ctk/-ctv {t}', {'-ctk': t, '-ctv': t, '--cache-type-k': 'REMOVE', '--cache-type-v': 'REMOVE'})
+                for t in kv_types if not (k == v == t)]))
+
+        # 2c. KV cache type of the draft model / MTP head (-ctkd/-ctvd). Only when speculative decoding runs a
+        #     draft context (draft-mtp, draft-eagle3, -md...); n-gram drafting has none.
+        if sweep.get('kv_cache') and self._has_draft_context(params):
+            kv_types = self._kv_sweep_types()
+            k = str(self._get_param(params, '-ctkd', '--cache-type-k-draft', '--spec-draft-type-k',
+                                    default='f16')).lower()
+            v = str(self._get_param(params, '-ctvd', '--cache-type-v-draft', '--spec-draft-type-v',
+                                    default='f16')).lower()
+            dims.append((self.DRAFT_KV_CACHE_DIMENSION, [
+                (f'-ctkd/-ctvd {t}', {'-ctkd': t, '-ctvd': t, **self._DRAFT_KV_ALIAS_RESETS})
+                for t in kv_types if not (k == v == t)]))
 
         # 4. CPU threads: only matters when weights live in system RAM
         if sweep.get('threads') and self._uses_cpu_offload(params, strategy):
@@ -1554,10 +1896,191 @@ class TuningWizard:
             current = str(self._get_param(params, '--moe-cache-mib', default='0'))
             options = [] if current == '0' else [('MoE cache off', {'--moe-cache-mib': 'REMOVE'})]
             options += [(f'--moe-cache-mib {mib}', {'--moe-cache-mib': str(mib)})
-                        for mib in self.MOE_CACHE_CANDIDATES_MIB if str(mib) != current]
+                        for mib in self._moe_cache_candidates(params) if str(mib) != current]
             dims.append((self.MOE_CACHE_DIMENSION, options))
 
+        # 7. MoE cache CPU share (llama.cpp v1.0.0+): once the expert cache is full, let the CPU compute part of
+        #    the misses from RAM instead of uploading the experts over PCIe. Needs the winning cache size, so it
+        #    only appears after dimension 6 kept a cache. No extra memory.
+        if (sweep.get('moe_cache') and is_moe and self._experts_on_cpu(params)
+                and str(self._get_param(params, '--moe-cache-mib', default='0')) not in ('0', '')
+                and self._server_supports('--moe-cache-cpu-share')):
+            current = str(self._get_param(params, '--moe-cache-cpu-share', default='0'))
+            options = [] if current in ('0', '0.0') else [('CPU share 0', {'--moe-cache-cpu-share': 'REMOVE'})]
+            options += [(f'--moe-cache-cpu-share {share}', {'--moe-cache-cpu-share': share})
+                        for share in self.MOE_CACHE_CPU_SHARE_CANDIDATES if share != current]
+            dims.append((self.MOE_CACHE_CPU_SHARE_DIMENSION, options))
+
+        # 8. Per-layer embedding table (Qwen4 engram, Gemma 4 PLE): resident in RAM vs read from disk per token.
+        #    The difference depends on the drive (large on SATA, small on NVMe), so it is measured, not guessed.
+        features = self.model_features
+        if (sweep.get('lazy_ple') and features and features.ple_lazy_capable and features.ple_bytes > 4 * 1024 ** 3
+                and self._server_supports('-lzm')):
+            current = str(self._get_param(params, '-lzm', '--lazy-mode', default='auto'))
+            options = []
+            if current != 'off' and self._ple_fits_in_ram(features.ple_bytes / 1024 ** 3):
+                options.append(('-lzm off (table in RAM)', {'-lzm': 'off', '--lazy-mode': 'REMOVE'}))
+            if current != 'on':
+                options.append(('-lzm on (table read from disk)', {'-lzm': 'on', '--lazy-mode': 'REMOVE'}))
+            dims.append((self.LAZY_PLE_DIMENSION, options))
+
         return [d for d in dims if d[1]]
+
+    def _speculative_depth_candidates(self, dim_name, candidates):
+        """{draft depth: (label, overrides)} of the speculative dimension's depth candidates ({} otherwise)."""
+        if dim_name != self.SPECULATIVE_DIMENSION:
+            return {}
+        depths = {}
+        for label, overrides in candidates:
+            try:
+                depths[int(overrides['--spec-draft-n-max'])] = (label, overrides)
+            except (KeyError, TypeError, ValueError):
+                continue
+        return depths
+
+    def _current_spec_depth(self, params):
+        """Draft depth of a model-based drafter in params (MTP head or draft model), or None when none runs or
+        its depth is unknown."""
+        types = self._spec_types(params)
+        if not any(t.startswith('draft-') for t in types):
+            return None
+        depth = self._get_param(params, '--spec-draft-n-max', '--draft-max', '--draft')
+        if depth is None and 'draft-mtp' in types:
+            depth = self._mtp_default_depth()
+        try:
+            return int(depth)
+        except (TypeError, ValueError):
+            return None
+
+    def _start_spec_depth(self, depths):
+        """Where the depth climb starts when speculative decoding is off: the MTP default, else the middle."""
+        try:
+            default = int(self._mtp_default_depth()) if self.analysis.get('model_has_mtp') else None
+        except (TypeError, ValueError):
+            default = None
+        return default if default in depths else depths[len(depths) // 2]
+
+    def _kv_sweep_types(self):
+        """KV_SWEEP_TYPES that the llama-server being tuned accepts (all of them when the build cannot be read)."""
+        executable = llama_cli.find_server_executable(self.llamacpp_dir, self.initial_params.get('Executable', ''))
+        cli_info = llama_cli.get_cli_info(executable)
+        entry = cli_info.entry('-ctk') if cli_info else None
+        allowed = {o.lower() for o in entry.options} if entry and entry.options else None
+        arch = self.model_features.architecture if self.model_features else ''
+        refused = set(self._unsupported_kv_types)
+        if arch in self._FP8_KV_UNSUPPORTED_ARCHS:
+            refused.add('f8_e4m3')
+        return [t for t in self.KV_SWEEP_TYPES if (allowed is None or t in allowed) and t not in refused]
+
+    def _spec_types(self, params):
+        """The --spec-type list in params ('draft-mtp,ngram-mod' -> ['draft-mtp', 'ngram-mod']); 'none' is empty."""
+        value = str(self._get_param(params, '--spec-type', default='') or '')
+        return [t.strip() for t in value.split(',') if t.strip() and t.strip() != 'none']
+
+    def _spec_type_supported(self, spec_type):
+        """Whether the llama-server being tuned lists spec_type for --spec-type (True when it cannot be read)."""
+        executable = llama_cli.find_server_executable(self.llamacpp_dir, self.initial_params.get('Executable', ''))
+        cli_info = llama_cli.get_cli_info(executable)
+        entry = cli_info.entry('--spec-type') if cli_info else None
+        return not (entry and entry.options) or spec_type in entry.options
+
+    def _has_draft_context(self, params):
+        """True when speculative decoding uses a draft context with its own KV cache (MTP head, draft model)."""
+        if self._get_param(params, '-md', '--model-draft') or self._get_param(self.initial_params, '-md',
+                                                                              '--model-draft'):
+            return True
+        spec_type = str(self._get_param(params, '--spec-type', default='') or '')
+        return any(t.strip().startswith('draft-') for t in spec_type.split(','))
+
+    # A sweep candidate is only blamed for VRAM it uses beyond the current best, measured the same way
+    SWEEP_VRAM_TOLERANCE_MIB = 128
+    # A candidate as fast as the best (within SWEEP_MIN_GAIN) wins when it frees at least this much VRAM in total
+    SWEEP_VRAM_SAVING_MIB = 512
+
+    def _vram_saving_mib(self, params, result, reference):
+        """
+        MiB of VRAM a sweep candidate frees in total compared with the current best (both measured after a
+        benchmark), over the GPUs the model uses; 0 when unknown or when any of them loses more than the noise.
+        """
+        free = self._gpu_free_mib(result.get('vram'))
+        ref_free = self._gpu_free_mib((reference or {}).get('vram'))
+        gpu_ids = self._ts_gpu_ids(params)
+        if not gpu_ids:
+            multi = (len(self.analysis.get('gpus', [])) > 1
+                     and self._get_param(params, '-sm', '--split-mode', default='layer') != 'none')
+            gpu_ids = set(self._device_order()) if multi else {self.primary_gpu_id}
+        deltas = [free[g] - ref_free[g] for g in gpu_ids if g in free and g in ref_free]
+        if not deltas or len(deltas) < len(gpu_ids) or min(deltas) < -self.SWEEP_VRAM_TOLERANCE_MIB:
+            return 0.0
+        return sum(deltas)
+
+    def _sweep_floor_deficits(self, params, result, reference_vram=None):
+        """
+        {GPU id: MiB under the per-GPU floor} for a sweep benchmark, {} when fine or not measurable.
+
+        VRAM is read right after the benchmark, when llama.cpp's CUDA pools have grown with a 2K-token prompt:
+        more than the idle reading of Phase 4.6, so the tuned configuration itself can sit under the floor.
+        With reference_vram (the current best, measured the same way) a GPU only counts when the candidate
+        leaves it with less free VRAM than the reference, beyond SWEEP_VRAM_TOLERANCE_MIB of noise.
+        """
+        if not self._enforce_vram_floor or not result.get('vram'):
+            return {}
+        gpu_ids = self._ts_gpu_ids(params)
+        if not gpu_ids:
+            sm = self._get_param(params, '-sm', '--split-mode', default='layer')
+            multi = len(self.analysis.get('gpus', [])) > 1 and sm != 'none'
+            gpu_ids = set(self._device_order()) if multi else {self.primary_gpu_id}
+        deficits = self._vram_floor_deficits(result['vram'], gpu_ids)
+        if deficits and reference_vram:
+            free = self._gpu_free_mib(result['vram'])
+            ref_free = self._gpu_free_mib(reference_vram)
+            deficits = {gid: d for gid, d in deficits.items()
+                        if gid not in ref_free or free.get(gid, 0.0) < ref_free[gid] - self.SWEEP_VRAM_TOLERANCE_MIB}
+        return deficits
+
+    def _mmproj_on_gpu(self, params):
+        """True when a vision projector is configured and offloaded to the GPU (the default)."""
+        has_mmproj = (self._get_param(params, '--mmproj', '-mm')
+                      or self._get_param(self.initial_params, '--mmproj', '-mm'))
+        if not has_mmproj:
+            return False
+        flag = '--no-mmproj-offload'
+        return not any(flag in p and p[flag] != 'REMOVE' for p in (params, self.initial_params))
+
+    def _cpu_expert_mib(self, params):
+        """MiB of MoE expert weights kept in system RAM by -cmoe / -ncmoe, or None when unknown (-ot rules)."""
+        sizes = getattr(self.model_features, 'tensor_sizes', None) if self.model_features else None
+        if not sizes:
+            return None
+        per_layer = {}
+        for name, size in sizes.items():
+            match = re.match(r'blk\.(\d+)\.ffn_\w*_exps\.', name)
+            if match:
+                per_layer[int(match.group(1))] = per_layer.get(int(match.group(1)), 0) + size
+        if not per_layer:
+            return None
+        if any(key in params and params[key] != 'REMOVE' for key in ('-cmoe', '--cpu-moe')):
+            return sum(per_layer.values()) / 1024 ** 2
+        if self._get_param(params, '-ot', '--override-tensor'):
+            return None  # expert placement set by regex rules: do not guess
+        try:
+            n_cpu = int(self._get_param(params, '-ncmoe', '--n-cpu-moe', default='0'))
+        except (TypeError, ValueError):
+            return None
+        return sum(size for layer, size in per_layer.items() if layer < n_cpu) / 1024 ** 2
+
+    def _moe_cache_candidates(self, params):
+        """MOE_CACHE_CANDIDATES_MIB without the sizes larger than needed to hold every expert kept in RAM."""
+        cpu_mib = self._cpu_expert_mib(params)
+        if not cpu_mib:
+            return self.MOE_CACHE_CANDIDATES_MIB
+        # Keep every size below the expert total plus the first one that holds it all; larger ones only cost VRAM.
+        kept = []
+        for mib in self.MOE_CACHE_CANDIDATES_MIB:
+            kept.append(mib)
+            if mib >= cpu_mib:
+                break
+        return tuple(kept)
 
     def _experts_on_cpu(self, params):
         """True when some MoE expert weights live in system RAM (-cmoe, -ncmoe N or an -ot ...exps=CPU rule)."""
@@ -1583,7 +2106,11 @@ class TuningWizard:
         metric_name = {'tg': 'generation speed', 'pp': 'prompt processing speed', 'balanced': 'balanced pp/tg'}[metric]
         yield {'action': 'log', 'message': f"\n[PHASE 6] Performance Sweep (ranking by {metric_name})..."}
 
-        best_params = final_params.copy()
+        # The chosen optimizations (MTP, KV type, -lzm...) live in base_params, not in final_params. Start from
+        # both: otherwise a dimension that touches one of their keys (--spec-type) resets it for every later
+        # test and in the saved result, and candidates are built as if the option were not set.
+        start_params = {**self.base_params, **final_params}
+        best_params = start_params.copy()
         best_result = baseline
         best_score = self._sweep_score(baseline, metric)
         rows = [('baseline', baseline)]
@@ -1596,31 +2123,118 @@ class TuningWizard:
             resets = {k: self.initial_params.get(k, 'REMOVE') for k in touched_keys if k not in params}
             return {**resets, **params}
 
-        dimension_names = [name for name, _ in self._build_sweep_dimensions(best_params, sweep, strategy)]
-        for dim_name in dimension_names:
-            # Rebuild candidates from the current best so each dimension starts from the winner so far
-            candidates = dict(self._build_sweep_dimensions(best_params, sweep, strategy)).get(dim_name, [])
-            if not candidates:
-                continue
+        done_dimensions = set()
+        while True:
+            # Rebuild candidates from the current best so each dimension starts from the winner so far. Some
+            # dimensions only exist once an earlier one won (MoE cache CPU share needs a cache size).
+            # Candidates are built from what the editor holds: the user's command under the tuned values. Without
+            # the user's own flags (-ub 1024, -t 10...) a dimension took the default as current, re-tested the
+            # user's value as a candidate and never tried the default.
+            editor_view = {**self.initial_params, **with_resets(best_params)}
+            pending = [(name, cands) for name, cands in self._build_sweep_dimensions(editor_view, sweep, strategy)
+                       if name not in done_dimensions]
+            if not pending:
+                break
+            dim_name, candidates = pending[0]
+            done_dimensions.add(dim_name)
             yield {'action': 'log', 'message': f"\n> Sweep dimension: {dim_name} ({len(candidates)} candidate(s))"}
             dim_winner = None
-            for label, overrides in candidates:
+            dim_start_score = best_score
+            best = [best_score, best_result, best_params]
+
+            def test_candidate(label, overrides):
+                """Benchmarks one candidate and adopts it when it wins. Returns (score, or None when it failed or
+                was rejected; True when the rest of an ascending-memory dimension must be skipped)."""
+                nonlocal dim_winner
                 touched_keys.update(overrides)
-                candidate_params = with_resets({**best_params, **overrides})
+                candidate_params = with_resets({**best[2], **overrides})
                 yield {'action': 'log', 'message': f"> Testing: {label}"}
                 result = yield from self._run_final_benchmark(candidate_params, label=f'Sweep: {label}')
                 if not result['success']:
                     rows.append((label, None))
+                    kv_type = overrides.get('-ctk') if dim_name == self.KV_CACHE_DIMENSION else None
+                    if (kv_type and self._KV_TYPE_FACTORS.get(kv_type, 1.0)
+                            <= self._kv_cost_factor(best[2]) + 0.05):
+                        # It needs no more memory than the working KV type: the model does not support it
+                        self._unsupported_kv_types.add(kv_type)
+                        yield {'action': 'log', 'message': f"  > {kv_type} needs no more memory than the current KV "
+                                                           f"cache: unsupported by this model, not tested again."}
                     if dim_name in self._ASCENDING_MEMORY_DIMENSIONS:
                         yield {'action': 'log', 'message': "  > Out of memory: skipping the larger values of this dimension."}
-                        break
-                    continue
+                        return None, True
+                    return None, False
+                deficits = self._sweep_floor_deficits(candidate_params, result, best[1].get('vram'))
+                if deficits:
+                    rows.append((label, 'below the VRAM floor'))
+                    yield {'action': 'log', 'message': "  > Rejected: leaves " + ', '.join(
+                        f"GPU {gid} {d:.0f} MiB under" for gid, d in sorted(deficits.items()))
+                        + f" the {self._vram_floor_mib():.0f} MiB per-GPU VRAM floor."}
+                    return None, dim_name in self._ASCENDING_MEMORY_DIMENSIONS
                 rows.append((label, result))
                 score = self._sweep_score(result, metric)
-                if score > best_score * self.SWEEP_MIN_GAIN:
-                    yield {'action': 'log', 'message': f"  > New best ({best_score:.2f} -> {score:.2f})."}
-                    best_score, best_result, best_params = score, result, candidate_params
+                saved_mib = self._vram_saving_mib(candidate_params, result, best[1])
+                if score > best[0] * self.SWEEP_MIN_GAIN:
+                    yield {'action': 'log', 'message': f"  > New best ({best[0]:.2f} -> {score:.2f})."}
+                    best[:] = [score, result, candidate_params]
                     dim_winner = label
+                elif (dim_name == self.NGRAM_DIMENSION and self.NGRAM_SPEC_TYPE in self._spec_types(candidate_params)
+                      and score >= best[0] / self.SWEEP_MIN_GAIN):
+                    # N-gram drafting costs no VRAM. Where the answer repeats the prompt (code edits, rewrites)
+                    # it decodes up to 4x faster (Qwen4: 117 -> 475 t/s), which the 256-token benchmark answer
+                    # rarely shows (110 vs 111 t/s), so not being slower is enough to keep it.
+                    yield {'action': 'log', 'message': f"  > Same speed on the benchmark ({best[0]:.2f} -> "
+                                                       f"{score:.2f}); kept: answers that repeat the prompt "
+                                                       f"(code edits, rewrites) decode much faster."}
+                    best[:] = [score, result, candidate_params]
+                    dim_winner = label
+                elif score >= best[0] / self.SWEEP_MIN_GAIN and saved_mib >= self.SWEEP_VRAM_SAVING_MIB:
+                    # Same speed within noise but less VRAM: keep it, the memory is worth more context
+                    # (Phase 7) or headroom for other programs.
+                    yield {'action': 'log', 'message': f"  > Same speed ({best[0]:.2f} -> {score:.2f}) with "
+                                                       f"{saved_mib:.0f} MiB less VRAM: keeping it."}
+                    best[:] = [score, result, candidate_params]
+                    dim_winner = label
+                return score, False
+
+            depth_candidates = self._speculative_depth_candidates(dim_name, candidates)
+            if depth_candidates:
+                # Speculative depth: speed rises then falls with depth (MTP on Qwen4: 101 / 110 / 103 / 93 / 83 t/s
+                # at 1..5), so climb from the current depth while it gets faster instead of loading all of them.
+                depth_labels = {label for label, _ in depth_candidates.values()}
+                for label, overrides in candidates:
+                    if label not in depth_labels:  # 'speculative off'
+                        yield from test_candidate(label, overrides)
+                anchor = self._current_spec_depth(editor_view)
+                anchor_score = dim_start_score
+                if anchor is None:
+                    # Speculative decoding is off: start from the default depth
+                    anchor = self._start_spec_depth(sorted(depth_candidates))
+                    anchor_score, _ = yield from test_candidate(*depth_candidates.pop(anchor))
+                    anchor_score = anchor_score or 0.0
+                skipped = 0
+                for direction in (1, -1):
+                    depths = sorted((d for d in depth_candidates if (d - anchor) * direction > 0),
+                                    key=lambda d: abs(d - anchor))
+                    prev_score, improved = anchor_score, False
+                    for i, depth in enumerate(depths):
+                        score, _ = yield from test_candidate(*depth_candidates[depth])
+                        if score is None or score <= prev_score:
+                            skipped += len(depths) - i - 1
+                            break
+                        prev_score, improved = score, True
+                    if improved:
+                        # The other side of the peak can only be slower
+                        skipped += sum(1 for d in depth_candidates if (d - anchor) * direction < 0)
+                        break
+                if skipped:
+                    yield {'action': 'log', 'message': f"> Speculative depth: {skipped} depth(s) further from the "
+                                                       f"fastest one not tested (speed only falls past the peak)."}
+            else:
+                for label, overrides in candidates:
+                    _, stop = yield from test_candidate(label, overrides)
+                    if stop:
+                        break
+            best_score, best_result, best_params = best
             if dim_winner:
                 yield {'action': 'log', 'message': f"> {dim_name}: keeping '{dim_winner}'."}
             else:
@@ -1630,22 +2244,129 @@ class TuningWizard:
         table = ["\n" + "-" * 25 + " Sweep Results " + "-" * 25,
                  f"{'Configuration':<34}{'PP t/s':>10}{'TG t/s':>10}{'Draft acc.':>12}"]
         for label, res in rows:
-            if res is None:
-                table.append(f"{label:<34}{'failed (OOM / crash)':>32}")
+            if res is None or isinstance(res, str):
+                table.append(f"{label:<34}{res or 'failed (OOM / crash)':>32}")
                 continue
             acc = res.get('draft_acceptance')
             table.append(f"{label:<34}{res.get('pp_tps', 0.0):>10.1f}{res.get('tps', 0.0):>10.2f}"
                          f"{(f'{acc * 100:.0f}%' if acc is not None else '-'):>12}")
         yield {'action': 'log', 'message': "\n".join(table)}
 
-        changes = {k: v for k, v in best_params.items() if final_params.get(k) != v and v != 'REMOVE'}
-        removed = [k for k, v in best_params.items() if v == 'REMOVE' and k in final_params]
+        changes = {k: v for k, v in best_params.items() if start_params.get(k) != v and v != 'REMOVE'}
+        removed = [k for k, v in best_params.items()
+                   if v == 'REMOVE' and start_params.get(k, 'REMOVE') != 'REMOVE']
         if changes or removed:
             yield {'action': 'log', 'message': f"> Sweep improved the configuration. Changes: {changes or ''} "
                                                f"{('removed: ' + ', '.join(removed)) if removed else ''}"}
         else:
             yield {'action': 'log', 'message': "> The tuned configuration was already the fastest tested."}
         return with_resets(best_params), best_result
+
+    # Share of the VRAM freed by the sweep that Phase 7 may spend on context (the rest absorbs estimate error)
+    CONTEXT_REGROW_SAFETY = 0.9
+
+    def _kv_gpu_shares(self, params):
+        """{logical GPU id: share of the KV cache}: the -ts share, an even share with '-sm layer/tensor' and no -ts,
+        or everything on the primary GPU (single GPU / '-sm none')."""
+        shares = self._ts_shares(params)
+        if shares:
+            return {gid: s for gid, s in shares.items() if s > 0}
+        if (len(self.analysis.get('gpus', [])) > 1
+                and self._get_param(params, '-sm', '--split-mode', default='layer') != 'none'):
+            order = self._device_order()
+            return {gid: 1.0 / len(order) for gid in order}
+        return {self.primary_gpu_id: 1.0}
+
+    def _predicted_context_cap(self, params, current_ctx, strategy):
+        """
+        Largest context (tokens, multiple of 256) the free VRAM of the last passing load test can hold above the
+        per-GPU floor, or None when that test did not run params (other than -c) or the KV cost is unknown.
+        With a multi-GPU -ts the room of all GPUs adds up (-ts balancing moves load between them); otherwise the
+        GPU with the least room for its KV share sets the limit.
+        """
+        last = self._last_success_params
+        vram = getattr(self, 'last_successful_vram_info', None)
+        if not last or not vram:
+            return None
+        if {k: v for k, v in last.items() if k != '-c'} != {k: v for k, v in params.items() if k != '-c'}:
+            return None
+        kv_mib = self.analysis.get('kv_mb_per_token', 0.0) * self._kv_cost_factor(self.base_params, params)
+        if kv_mib <= 0:
+            return None
+        try:
+            tested_ctx = int(last.get('-c') or current_ctx)
+        except (TypeError, ValueError):
+            return None
+        free = self._gpu_free_mib(vram)
+        shares = self._kv_gpu_shares(params)
+        if not free or any(gid not in free for gid in shares):
+            return None
+        floor = self._vram_floor_mib() if self._enforce_vram_floor else 0.0
+        if len(shares) > 1 and self._ts_shares(params):
+            tokens = sum(max(0.0, free[gid] - floor) for gid in shares) / kv_mib
+        else:
+            tokens = min((free[gid] - floor) / (kv_mib * share) for gid, share in shares.items())
+        tokens = max(0.0, tokens) * self.CONTEXT_PREDICTION_SAFETY
+        return int(tested_ctx + tokens) // 256 * 256
+
+    def _freed_context_tokens(self, params, before_vram, after_vram):
+        """
+        Context tokens that the VRAM freed between two benchmarks (both measured right after a benchmark)
+        can hold with params' KV cache type. Each GPU holds its -ts share of the KV cache (an even share with
+        '-sm tensor'), so the GPU that gained least relative to its share sets the limit.
+        """
+        free_before, free_after = self._gpu_free_mib(before_vram), self._gpu_free_mib(after_vram)
+        kv_mib = self.analysis.get('kv_mb_per_token', 0.0) * self._kv_cost_factor(self.base_params, params)
+        if not free_before or not free_after or kv_mib <= 0:
+            return 0
+        shares = self._kv_gpu_shares(params)
+        tokens = []
+        for gid, share in shares.items():
+            if gid not in free_before or gid not in free_after:
+                return 0
+            tokens.append((free_after[gid] - free_before[gid]) / (kv_mib * share))
+        return max(0, int(min(tokens))) if tokens else 0
+
+    def _regrow_context_after_sweep(self, params, sweep_baseline, sweep_result, strategy, target_context):
+        """
+        Phase 7: the sweep can free VRAM (-ub 512 instead of 1024 freed ~1 GB per GPU on Qwen4, as can a
+        smaller KV type or the vision encoder on the CPU), but Phase 4 sized the context before it ran. When
+        the user asked for the largest context, grow it again from the tuned value, spending only the VRAM
+        the sweep freed, so the free VRAM left by Phase 4.6 stays as it was. Returns (params, result).
+        """
+        try:
+            current_c = int(self._get_param(params, '-c', '--ctx-size', default='0'))
+            target = int(target_context or 0)
+        except (TypeError, ValueError):
+            return params, sweep_result
+        if sweep_result is sweep_baseline or not current_c or current_c >= target:
+            return params, sweep_result
+        freed = int(self._freed_context_tokens(params, sweep_baseline.get('vram'), sweep_result.get('vram'))
+                    * self.CONTEXT_REGROW_SAFETY)
+        if freed < max(4096, current_c // 10):
+            return params, sweep_result
+        goal = min(target, (current_c + freed) // 256 * 256)
+        yield {'action': 'log', 'message': f"\n[PHASE 7] The sweep freed VRAM for ~{freed} more tokens of context. "
+                                           f"Growing the context from {current_c} toward {goal}..."}
+        # The editor must hold the winner, resets included; the search then works on the plain values
+        yield {'action': 'update_params', 'params': self._editor_params(params)}
+        clean = {k: v for k, v in params.items() if v != 'REMOVE'}
+        # predict=False: the last load test's VRAM predates the sweep's changes; goal is already the prediction
+        grown = yield from self._tune_context_size_adaptive(clean, strategy, goal, start_ctx=current_c,
+                                                            back_fill=False, predict=False)
+        new_c = int(grown.get('-c', current_c))
+        if new_c <= current_c:
+            yield {'action': 'log', 'message': f"> No larger context loaded: keeping {current_c}."}
+            yield {'action': 'update_params', 'params': self._editor_params(params)}
+            return params, sweep_result
+        result = yield from self._run_final_benchmark({**params, **grown}, label='Final configuration (larger context)')
+        if not result['success']:
+            yield {'action': 'log', 'message': f"> The larger context was unstable: keeping {current_c}."}
+            yield {'action': 'update_params', 'params': self._editor_params(params)}
+            return params, sweep_result
+        yield {'action': 'log', 'message': f"> Context {current_c} -> {new_c} with the sweep's settings "
+                                           f"({self._format_result(result)})."}
+        return {**params, **grown}, result
 
     def _get_best_gpu_id(self):
         gpus = self.analysis.get('gpus', [])

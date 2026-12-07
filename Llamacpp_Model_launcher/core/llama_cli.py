@@ -261,6 +261,13 @@ _ALIAS_UPGRADES = {
 
 _LOAD_MODE_FLAGS = ('--no-mmap', '--mmap', '--mlock')
 
+# Flags deleted outright (no "argument has been removed" stub left in --help): llama-server refuses to
+# start with them. Dropped only when the installed build does not know them.
+_DELETED_FLAGS = {
+    '-dt': 'KV defragmentation was removed in llama.cpp v1.0.0',
+    '--defrag-thold': 'KV defragmentation was removed in llama.cpp v1.0.0',
+}
+
 # Options that may legitimately appear several times in one command.
 _REPEATABLE_FLAGS = {'-ot', '--override-tensor', '-otd', '--override-tensor-draft', '--override-kv', '--lora',
                      '--lora-scaled', '--control-vector', '--control-vector-scaled', '-l', '--logit-bias',
@@ -335,6 +342,10 @@ def migrate_parameters(params, cli_info):
         if cli_info is not None and cli_info.is_removed(key):
             notes.append(f"Dropped '{key}': removed from this llama.cpp build "
                          f"({cli_info.entry(key).description[:90]}).")
+            continue
+
+        if key in _DELETED_FLAGS and cli_info is not None and not cli_info.is_known(key):
+            notes.append(f"Dropped '{key}': {_DELETED_FLAGS[key]}.")
             continue
 
         result.append(p)

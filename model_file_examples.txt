@@ -1,3 +1,12 @@
+Qwen4-35B-A3B-UD-Q4_K_XL-MultiGPU (2x16 GB, needs llama.cpp v1.1.1 / b12977+, run Tune Model to refine)
+llama-server.exe -m D:/models/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf --mmproj D:/models/Qwen4-35B-A3B-GGUF/mmproj-BF16.gguf --jinja --no-warmup -ngl 99 -fit off -np 1 --flash-attn on -lm none -lzm on -c 262144 -ctk q8_0 -ctv q8_0 --device CUDA0,CUDA1 -sm layer -ts 0.5,0.5 -mg 0 --spec-type draft-mtp --spec-draft-n-max 2
+
+Qwen4-35B-A3B-UD-Q4_K_XL-SingleGPU (16 GB: experts of 20 layers in RAM + GPU expert cache)
+llama-server.exe -m D:/models/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf --jinja --no-warmup -ngl 99 -fit off -np 1 --flash-attn on -lm none -lzm on -c 65536 -ctk q8_0 -ctv q8_0 -sm none -mg 0 -ncmoe 20 --moe-cache-mib 2048 --spec-type draft-mtp --spec-draft-n-max 2
+
+Qwen4-35B-A3B-UD-Q4_K_XL-NoThinking
+llama-server.exe -m D:/models/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf --jinja --no-warmup -ngl 99 -fit off -np 1 --flash-attn on -lm none -lzm on -c 131072 -ctk q8_0 -ctv q8_0 -rea off --temp 0.7 --top-p 0.8 --top-k 20 --min-p 0.0 --presence-penalty 1.5 --spec-type draft-mtp --spec-draft-n-max 2
+
 gpt-oss-20b-MXFP4
 llama-server.exe -m D:\lm_studio\lmstudio-community\gpt-oss-20b-GGUF\gpt-oss-20b-MXFP4.gguf --jinja -c 131000 -ngl 999 -fa on --temp 1.0 --top-k 100 --top-p 1.0 --min-p 0.05 --repeat-penalty 1.1 -lm none --split-mode none --main-gpu 0 --parallel 1 --ubatch-size 8192 --batch-size 8192 --seed 1 -np 1 -fit off --no-warmup --spec-type ngram-simple
 

@@ -291,9 +291,25 @@ class SystemAnalyzer:
                 yield "[ANALYSIS] Reading architecture from GGUF metadata..."
                 self.results["model_architecture"] = "Mixture of Experts (MoE)" if features.is_moe else "Dense"
                 self.results["model_has_mtp"] = features.has_mtp
+                self.results["model_gguf_arch"] = features.architecture
                 yield (f"> GGUF architecture '{features.architecture}': {features.block_count} blocks"
                        + (f", {features.expert_count} experts ({features.expert_used_count} active)" if features.is_moe else "")
                        + (f", {features.mtp_layers} MTP layer(s) for speculative decoding" if features.has_mtp else ""))
+                if features.mtp_in_sidecar:
+                    yield ("> Model declares MTP layers but this GGUF has no MTP tensors (the MTP head is a separate "
+                           "sidecar file). Add it with -md to use --spec-type draft-mtp.")
+                if features.has_ple:
+                    # The per-layer embedding table is a layer-input tensor: llama.cpp keeps it in the CPU (or reads
+                    # it lazily from disk) and never offloads it. Size every VRAM calculation without it.
+                    file_gb = self.results["model_size_gb"] or 0
+                    ple_gb = round(features.ple_bytes / (1024 ** 3), 2)
+                    self.results["model_file_size_gb"] = file_gb
+                    self.results["model_ple_gb"] = ple_gb
+                    self.results["model_ple_lazy"] = features.ple_lazy_capable
+                    self.results["model_size_gb"] = round(max(0.1, file_gb - ple_gb), 2)
+                    yield (f"> Per-layer embedding table (PLE/engram): {ple_gb} GB, kept off the GPU"
+                           + (" and read from disk on demand with --lazy-mode" if features.ple_lazy_capable else " (system RAM)")
+                           + f". GPU-offloadable weights: {self.results['model_size_gb']} GB.")
             else:
                 yield "[ANALYSIS] Determining architecture from filename..."
                 lower_filename = filename.lower()

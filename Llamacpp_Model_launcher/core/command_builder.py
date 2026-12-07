@@ -18,11 +18,15 @@ def _parse_args(args_str: str) -> list[str]:
     the backslash. This corrupts JSON values like "{\"key\": true}" and also
     mangles Windows paths with backslashes.
 
-    This parser:
-    - Treats \\ as a literal backslash (preserving Windows paths)
-    - Treats \" as an escaped quote ONLY inside double-quoted strings
-    - Handles single-quoted strings (no escape processing)
-    - Handles unquoted tokens with space separation
+    Backslashes follow the Windows command-line rules (CommandLineToArgvW), the exact
+    inverse of subprocess.list2cmdline() that build() uses, so parse(build(x)) == x:
+    - Backslashes not followed by a double quote are literal (Windows paths keep them)
+    - 2n backslashes + " -> n backslashes, and the quote opens/closes a quoted section
+    - 2n+1 backslashes + " -> n backslashes and a literal quote, quoted or not. An unquoted
+      {\"key\":true} is therefore {"key":true}: before, the backslashes were kept, the
+      value was escaped again on every save and llama-server received invalid JSON
+    - "" inside a double-quoted section is a literal quote
+    - A token starting with a single quote runs to the next single quote (no escapes)
     """
     tokens = []
     i = 0
@@ -34,30 +38,7 @@ def _parse_args(args_str: str) -> list[str]:
             i += 1
             continue
 
-        if args_str[i] == '"':
-            # Double-quoted string - process escape sequences
-            # Handles both \" (shell-style) and "" (Windows list2cmdline-style)
-            i += 1  # skip opening quote
-            chars = []
-            while i < length:
-                ch = args_str[i]
-                if ch == '\\' and i + 1 < length and args_str[i + 1] == '"':
-                    # Shell-style escaped quote: \"
-                    chars.append('"')
-                    i += 2
-                elif ch == '"' and i + 1 < length and args_str[i + 1] == '"':
-                    # Windows list2cmdline-style escaped quote: ""
-                    chars.append('"')
-                    i += 2
-                elif ch == '"':
-                    # End of quoted string
-                    i += 1
-                    break
-                else:
-                    chars.append(ch)
-                    i += 1
-            tokens.append(''.join(chars))
-        elif args_str[i] == "'":
+        if args_str[i] == "'":
             # Single-quoted string - no escape processing
             i += 1  # skip opening quote
             chars = []
@@ -68,11 +49,38 @@ def _parse_args(args_str: str) -> list[str]:
                 i += 1  # skip closing quote
             tokens.append(''.join(chars))
         else:
-            # Unquoted token
+            # Token with Windows command-line quoting: may mix unquoted and "quoted" parts
             chars = []
-            while i < length and not args_str[i].isspace():
-                chars.append(args_str[i])
-                i += 1
+            in_quotes = False
+            while i < length:
+                ch = args_str[i]
+                if ch == '\\':
+                    run_end = i
+                    while run_end < length and args_str[run_end] == '\\':
+                        run_end += 1
+                    n_backslashes = run_end - i
+                    if run_end < length and args_str[run_end] == '"':
+                        chars.append('\\' * (n_backslashes // 2))
+                        if n_backslashes % 2:
+                            chars.append('"')  # escaped quote
+                            i = run_end + 1
+                        else:
+                            i = run_end  # the quote is a delimiter, handled below
+                    else:
+                        chars.append('\\' * n_backslashes)
+                        i = run_end
+                elif ch == '"':
+                    if in_quotes and i + 1 < length and args_str[i + 1] == '"':
+                        chars.append('"')  # "" inside quotes
+                        i += 2
+                    else:
+                        in_quotes = not in_quotes
+                        i += 1
+                elif ch.isspace() and not in_quotes:
+                    break
+                else:
+                    chars.append(ch)
+                    i += 1
             tokens.append(''.join(chars))
 
     return tokens

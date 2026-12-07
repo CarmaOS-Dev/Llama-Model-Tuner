@@ -317,10 +317,15 @@ class SummaryPanel(QWidget):
         self.sweep_split_checkbox = QCheckBox("Split mode: layer vs tensor (-sm, multi-GPU)")
         self.sweep_split_checkbox.setToolTip(
             "'-sm tensor' (new) runs all GPUs in parallel on every layer instead of pipelining layers.\n"
-            "Often much faster with 2+ identical GPUs.")
-        self.sweep_spec_checkbox = QCheckBox("Speculative decoding depth (MTP / draft tokens)")
-        self.sweep_spec_checkbox.setToolTip("Tests --spec-draft-n-max values (and speculative off) when the model\n"
-                                            "has MTP layers or a draft model is configured.")
+            "Often much faster with 2+ identical GPUs.\n"
+            "With a vision projector (--mmproj) it is also tested with the projector on the CPU\n"
+            "(--no-mmproj-offload), which frees VRAM on the main GPU; images then take a few seconds longer.")
+        self.sweep_spec_checkbox = QCheckBox("Speculative decoding: depth + n-gram drafting")
+        self.sweep_spec_checkbox.setToolTip(
+            "Tests --spec-draft-n-max values (and speculative off) when the model has MTP layers or a\n"
+            "draft model is configured, then adds n-gram drafting to the winner (--spec-type ...,ngram-mod).\n"
+            "N-gram drafting copies tokens from the context: no VRAM, large gains when the answer repeats\n"
+            "the prompt (code edits, rewrites, tables, JSON), little on free prose.")
         self.sweep_ubatch_checkbox = QCheckBox("Micro-batch size (-ub 256 / 512 / 1024 / 2048)")
         self.sweep_ubatch_checkbox.setToolTip("Mainly changes prompt processing speed. Larger values use more VRAM.")
         self.sweep_threads_checkbox = QCheckBox("CPU threads (only with CPU offload)")
@@ -329,9 +334,26 @@ class SummaryPanel(QWidget):
         self.sweep_moe_cache_checkbox.setToolTip(
             "GPU cache for the MoE experts kept in system RAM (-cmoe / -ncmoe), llama.cpp v0.7.0+.\n"
             "Tests 512 / 1024 / 2048 / 4096 MiB, smallest first, until one runs out of VRAM.\n"
-            "Can nearly double generation speed when experts are offloaded.")
-        for cb in (self.sweep_split_checkbox, self.sweep_spec_checkbox, self.sweep_ubatch_checkbox,
-                   self.sweep_threads_checkbox, self.sweep_moe_cache_checkbox, self.sweep_bs_checkbox):
+            "Can nearly double generation speed when experts are offloaded.\n"
+            "Sizes larger than the experts kept in RAM are skipped (they only cost VRAM).\n"
+            "When a cache size wins, also tests --moe-cache-cpu-share 0.5 / 1.0 (llama.cpp v1.0.0+):\n"
+            "the CPU computes part of the cache misses instead of uploading experts over PCIe.")
+        self.sweep_kv_checkbox = QCheckBox("KV cache types (-ctk/-ctv, draft/MTP -ctkd/-ctvd)")
+        self.sweep_kv_checkbox.setToolTip(
+            "Tests f16 / q8_0 / f8_e4m3 (those the build accepts) for the model's KV cache at the tuned context,\n"
+            "and for the draft model / MTP head when speculative decoding is on.\n"
+            "f16 needs about twice the KV memory of q8_0: candidates that run out of VRAM or leave a GPU\n"
+            "under the free-VRAM floor are rejected. 4/5-bit types are not tested: their cost is quality,\n"
+            "which a speed benchmark cannot measure.")
+        self.sweep_lazy_checkbox = QCheckBox("Per-layer embeddings: RAM vs disk (-lzm off / on)")
+        self.sweep_lazy_checkbox.setToolTip(
+            "Qwen4 engram / Gemma 4 PLE tables (several GB) stay in the CPU.\n"
+            "-lzm off keeps them in RAM; -lzm on reads their rows from disk on every token.\n"
+            "On a SATA SSD the disk reads cost speed; on NVMe the difference is small.\n"
+            "-lzm off is only tested when there is enough free RAM.")
+        for cb in (self.sweep_split_checkbox, self.sweep_spec_checkbox, self.sweep_kv_checkbox,
+                   self.sweep_ubatch_checkbox, self.sweep_threads_checkbox, self.sweep_moe_cache_checkbox, self.sweep_lazy_checkbox,
+                   self.sweep_bs_checkbox):
             cb.setChecked(True)
             cb.setStyleSheet(WIDGET_STYLESHEET)
             sweep_layout.addWidget(cb)
@@ -435,13 +457,20 @@ class SummaryPanel(QWidget):
         has_mtp = data.get('model_has_mtp', False)
         self.sweep_split_checkbox.setEnabled(len(gpus) > 1)
         self.sweep_split_checkbox.setChecked(len(gpus) > 1)
-        self.sweep_spec_checkbox.setText("Speculative decoding depth (MTP detected)" if has_mtp
-                                         else "Speculative decoding depth (needs MTP layers or -md)")
+        self.sweep_spec_checkbox.setText("Speculative decoding: MTP depth + n-gram drafting (MTP detected)" if has_mtp
+                                         else "Speculative decoding: n-gram drafting (depth needs MTP layers or -md)")
 
         add_row(self.model_summary_layout, "Model Architecture", data.get('model_architecture', 'N/A'))
         add_row(self.model_summary_layout, "MTP Layers", "Yes (speculative decoding without a draft model)"
                 if has_mtp else "No")
-        add_row(self.model_summary_layout, "Model Size", f"{data.get('model_size_gb', 'N/A')} GB")
+        if data.get('model_ple_gb'):
+            # Per-layer embedding table (Qwen4 engram, Gemma 4 PLE): stays in the CPU / on disk, never in VRAM
+            add_row(self.model_summary_layout, "Model Size",
+                    f"{data.get('model_size_gb', 'N/A')} GB for GPU + {data['model_ple_gb']} GB per-layer embeddings "
+                    f"({'read from disk on demand' if data.get('model_ple_lazy') else 'system RAM'}); "
+                    f"file: {data.get('model_file_size_gb', 'N/A')} GB")
+        else:
+            add_row(self.model_summary_layout, "Model Size", f"{data.get('model_size_gb', 'N/A')} GB")
         add_row(self.model_summary_layout, "Model Layers", data.get('model_layers', 'N/A'))
         add_row(self.model_summary_layout, "Model Max Context", f"{data.get('model_max_context', 'N/A'):,}")
         if data.get('kv_mb_per_token'):
@@ -455,6 +484,9 @@ class SummaryPanel(QWidget):
                     ' '.join(f"{k} {v}" if v is not None else k for k, v in suggestion.items()))
         self.sweep_moe_cache_checkbox.setEnabled(data.get('model_is_moe', False)
                                                  or 'MoE' in str(data.get('model_architecture', '')))
+        has_lazy_ple = bool(data.get('model_ple_gb') and data.get('model_ple_lazy'))
+        self.sweep_lazy_checkbox.setEnabled(has_lazy_ple)
+        self.sweep_lazy_checkbox.setChecked(has_lazy_ple)
 
         # Update Spinbox Max to Model Max
         model_max = int(data.get('model_max_context', 32768))
@@ -564,9 +596,11 @@ class SummaryPanel(QWidget):
                 'metric': self.sweep_metric_combo.currentData(),
                 'split_mode': self.sweep_split_checkbox.isChecked() and self.sweep_split_checkbox.isEnabled(),
                 'speculative': self.sweep_spec_checkbox.isChecked(),
+                'kv_cache': self.sweep_kv_checkbox.isChecked(),
                 'ubatch': self.sweep_ubatch_checkbox.isChecked(),
                 'threads': self.sweep_threads_checkbox.isChecked(),
                 'moe_cache': self.sweep_moe_cache_checkbox.isChecked() and self.sweep_moe_cache_checkbox.isEnabled(),
+                'lazy_ple': self.sweep_lazy_checkbox.isChecked() and self.sweep_lazy_checkbox.isEnabled(),
                 'backend_sampling': self.sweep_bs_checkbox.isChecked(),
             },
         }

@@ -82,14 +82,18 @@ The Tuning Wizard is an automated system that finds the "Perfect Fit" for your m
 4.  **Phase 4**: Iteratively increases context size until memory is full.
 5.  **Benchmark**: Runs a final speed test through the server API and reports generation speed (TG t/s), prompt processing speed (PP t/s) and, with speculative decoding, the draft acceptance rate.
 6.  **Phase 6 - Performance Sweep** *(optional, enabled by default)*: keeping the context size found above, it benchmarks variations of the speed-related flags and keeps the fastest:
-    *   **Split mode** `-sm layer` vs `-sm tensor` (multi-GPU). `tensor` runs every GPU in parallel on each layer: generation is often much faster with identical GPUs, but prompt processing can be slower.
-    *   **Speculative decoding depth**: `--spec-draft-n-max` 1-5 for models with built-in MTP layers (detected from the GGUF), or 2-12 with a draft model (`-md`).
-    *   **Micro-batch** `-ub` 256/512/1024/2048 (prompt processing speed vs. VRAM).
+    *   **Split mode** `-sm layer` vs `-sm tensor` (multi-GPU). `tensor` runs every GPU in parallel on each layer: generation is often much faster with identical GPUs, but prompt processing can be slower. Skipped for architectures where llama.cpp refuses `-sm tensor` (DeepSeek 2/3.2, MiniMax, Mamba/Jamba, Inkling 2, Hunyuan V4...) and for Hadamard-folded GGUFs; Qwen4 supports it.
+    *   **Speculative decoding depth**: `--spec-draft-n-max` 1-5 for models with built-in MTP layers (detected from the GGUF), or 2-12 with a draft model (`-md`). The starting depth is 2 for Qwen4 and 3 for other models.
+    *   **N-gram drafting** `--spec-type ...,ngram-mod`: added to the winning depth (or alone without MTP/draft). It drafts tokens copied from the context, uses no VRAM, and makes answers that repeat the prompt (code edits, rewrites, JSON) several times faster (Qwen4: 117 -> 475 t/s rewriting a file). It is kept when it is not slower on the benchmark.
+    *   **Micro-batch** `-ub` 256/512/1024/2048 (prompt processing speed vs. VRAM). Tested before the KV cache types, so the VRAM a smaller batch frees can be used by them.
+    *   **KV cache types** `-ctk/-ctv` and, with MTP / a draft model, `-ctkd/-ctvd`: f16 / q8_0 / f8_e4m3 at the tuned context. f8_e4m3 is skipped where llama.cpp refuses it (Qwen4).
     *   **CPU threads** (only when weights are offloaded to RAM). On hybrid Intel CPUs the P-core count is tested.
-    *   **MoE expert cache** `--moe-cache-mib` 512-4096 (MoE models with experts in RAM via `-cmoe`/`-ncmoe`; llama.cpp v0.7.0+). Tested smallest first and stops at the first out-of-memory.
+    *   **MoE expert cache** `--moe-cache-mib` 512-4096 (MoE models with experts in RAM via `-cmoe`/`-ncmoe`; llama.cpp v0.7.0+). Tested smallest first and stops at the first out-of-memory; sizes larger than the experts in RAM are skipped. When a cache size wins, `--moe-cache-cpu-share` 0.5 / 1.0 is tested next (llama.cpp v1.0.0+): once the cache is full, the CPU computes that share of the misses instead of uploading experts over PCIe.
+    *   **Per-layer embeddings** `-lzm off` / `on` (Qwen4 engram, Gemma 4 PLE): table in RAM vs read from disk.
     *   **Backend sampling** `-bs` (experimental, off by default).
 
-    Choose **Rank by** = generation, prompt processing or balanced. Candidates that run out of memory are simply skipped. Every measurement is appended to `benchmark_history.jsonl`.
+    Choose **Rank by** = generation, prompt processing or balanced. A candidate must be 2% faster to win; one as fast that frees at least 512 MiB of VRAM also wins. Candidates that run out of memory or leave a GPU under the free-VRAM floor are skipped. Every measurement is appended to `benchmark_history.jsonl`.
+7.  **Phase 7 - Context after the sweep** *(with "Maximize context")*: when the sweep freed VRAM (smaller `-ub`, smaller KV type...), the context is grown again from the tuned size, using only the freed VRAM, and benchmarked once more.
 
 ---
 
@@ -108,7 +112,7 @@ The Tuning Wizard is an automated system that finds the "Perfect Fit" for your m
 ### 4c. llama.cpp Build Compatibility 🔧
 
 The launcher reads `llama-server --help` from your llama.cpp directory, so it always knows which flags your build accepts:
-*   **Automatic migration** when loading: `--no-mmap` → `-lm none`, `--mlock` → `-lm mlock`, `--draft N` → `--spec-draft-n-max N`, `--draft-min` → `--spec-draft-n-min`, `--no-webui` → `--no-ui`, and boolean flags stored with a value (`--context-shift disabled`). The editor is updated so you can **Save** the fixed command.
+*   **Automatic migration** when loading: `--no-mmap` → `-lm none`, `--mlock` → `-lm mlock`, `--draft N` → `--spec-draft-n-max N`, `--draft-min` → `--spec-draft-n-min`, `--no-webui` → `--no-ui`, `-dt`/`--defrag-thold` dropped (removed in llama.cpp v1.0.0), and boolean flags stored with a value (`--context-shift disabled`). The editor is updated so you can **Save** the fixed command.
 *   **Server port**: llama-server listens on **9931** by default since llama.cpp v0.7.0 (8080 before). Without `--port`, the launcher reads the default from your build and the real address from the `listening on` log line, so Auto-Open Web UI and the wizard benchmarks always reach the right port.
 *   **Warnings** for flags your build does not recognise (the server would refuse to start).
 *   **Duplicate aliases** (`-sm` + `--split-mode`) are collapsed, keeping the last one.
@@ -124,7 +128,14 @@ The application monitors your system memory in real-time while loading models.
 *   **Action**: The application immediately kills the `llama-server` process.
 *   **Why?**: This prevents your computer from freezing or crashing due to memory starvation (Swap Death).
 *   **macOS Note**: On Apple Silicon, RAM and "VRAM" are the same unified memory pool. The guard monitors total system RAM.
+*   Tensors read lazily from disk (`lazy read enabled` in the log, e.g. the Qwen4 per-layer embedding table) are not counted as RAM.
 *   *Note: You can disable this by unchecking "Ensure Safe Resource Overhead" in the Tuning Wizard, but this is dangerous.*
+
+**Slow-load Watchdog**:
+llama-server prints nothing while it copies the weights to the GPU, which can take many minutes from a slow drive (a SATA QLC SSD or an HDD). The wizard therefore does not time a load by the clock: it watches the server's disk reads, page faults and CPU time, and keeps waiting while they move.
+*   The load counts as **stalled** only after 120 s without any activity, or after 30 minutes in total. A stalled load is reported as such: it is never read as "does not fit in VRAM", so the wizard does not drop GPU layers because of a slow drive.
+*   Each test's own timeout starts once the model has loaded.
+*   "Still loading the model: N min elapsed" every minute is normal on a slow drive. Moving the GGUF to an NVMe drive makes tuning much faster.
 
 **MoE Infinite Loop Protection**:
 When tuning large models, the wizard detects if the model is too large for your total system memory and aborts, rather than retrying endlessly.
@@ -139,6 +150,8 @@ When tuning large models, the wizard detects if the model is too large for your 
 *   **Speculative Decoding**: Models with Multi-Token-Prediction layers (many Qwen3.x / GLM / DeepSeek "MTP" GGUFs) can use `--spec-type draft-mtp --spec-draft-n-max 3` with no extra model. Requesting `draft-mtp` on a model without MTP layers makes the server abort, so the wizard reads the GGUF first. With a separate draft model (`-md`) the wizard picks the matching `--spec-type` (draft-simple, draft-dflash, draft-eagle3...).
 *   **New memory controls**: `-fit on` lets llama.cpp choose unset `-ngl`/`-c`/`-ts` automatically (`-fitt` sets the free margin per GPU); `-ncffn N` keeps the dense FFN weights of the first N layers in RAM (the dense-model equivalent of `-ncmoe`); `-lm dio` (DirectIO) speeds up loading large models from NVMe.
 *   **Thinking models**: `-rea off` or `--reasoning-budget N` reduce the time to the first useful token much more than any memory flag.
+*   **Qwen4 (and other models with per-layer embedding tables)**: Qwen4-35B-A3B (GGUF architecture `qwen4exp`, llama.cpp v1.1.1 / b12977 or newer) ships a 10-22 GB per-layer "engram" table (`per_layer_token_embd`). llama.cpp never puts it on the GPU, and with `-lzm on` it reads its rows from disk on demand, so it takes neither VRAM nor RAM: a 34 GB Q4 file needs only ~23 GB on the GPU(s). The launcher reads the GGUF tensor table, sizes every VRAM calculation without it and proposes `-lzm on` (keep the GGUF on a local NVMe drive). Qwen4 also has a built-in MTP layer (`--spec-type draft-mtp`, best at 1-2 draft tokens), only 10 of its 40 layers keep a KV cache (long contexts are cheap), supports `-sm tensor` on several GPUs, and its GGUF already carries the recommended sampling (temp 1.0, top-p 0.95, top-k 20), which llama.cpp applies when you do not set `--temp`/`--top-p`/`--top-k`. For non-thinking use add `-rea off` (Qwen recommends temp 0.7, top-p 0.8, presence penalty 1.5). If the MTP head comes as a separate sidecar file, pass it with `-md`.
+*   **FP8 KV cache**: `-ctk f8_e4m3 -ctv f8_e4m3` (llama.cpp v1.0.0+) is about the size of `q8_0`. The wizard keeps proposing `q8_0`; try FP8 in the Benchmark dialog or by hand on GPUs with native FP8 (RTX 40/50).
 
 ### 7. Quick Launch (macOS)
 
@@ -154,6 +167,7 @@ Then open a new terminal and type `llama-launcher` from anywhere.
 
 *   **"Load Model" does nothing**: Check your Llama.cpp Directory path. On macOS with Homebrew, this should be `/opt/homebrew/bin`.
 *   **Resource Guard keeps killing my model**: Your model is too big for your physical memory. Try a higher quantization (e.g., Q4 instead of Q8) or a smaller context size.
+*   **Tuning says "Model load stalled"**: The server stopped reading the model for 2 minutes. Check that the drive is not asleep or busy (another app loading a model, antivirus scan) and try again; models on a network or USB drive load slowest.
 *   **Tuning fails with "Soft Failure"**: The server launched but didn't output text. This often happens with incompatible CUDA versions (Windows) or corrupted model files.
 *   **macOS: Model path has spaces**: Paths with spaces (e.g., `/Volumes/My Drive/models/...`) are handled automatically. Use backslash-escaping in the models file (e.g., `My\ Drive`).
 
@@ -311,10 +325,12 @@ Note: On macOS Apple Silicon, all layers are already in unified memory accessibl
 _windows_server_example = "D:\\NEURAL\\LlamaCpp\\CUDA\\llama-server"
 _windows_model_example = "D:\\NEURAL\\models\\Qwen3-30B-A3B-Instruct-2507-Q6_K\\Qwen3-30B-A3B-Instruct-2507-Q6_K.gguf"
 
-_KV_TYPES = ['f16', 'q8_0', 'q4_0', 'q4_1', 'iq4_nl', 'q5_0', 'q5_1', 'bf16', 'f32']
+# f8_e4m3: FP8 KV cache, llama.cpp v1.0.0+ (b12359)
+_KV_TYPES = ['f16', 'q8_0', 'f8_e4m3', 'q4_0', 'q4_1', 'iq4_nl', 'q5_0', 'q5_1', 'bf16', 'f32']
 
-_SPEC_TYPES = ['draft-mtp', 'draft-simple', 'draft-eagle3', 'draft-dflash', 'draft-dspark', 'ngram-mod',
-               'ngram-simple', 'ngram-map-k', 'ngram-map-k4v', 'ngram-cache', 'none']
+# draft-dflash2 / draft-lilicorr: llama.cpp v1.1.0+ (b12774)
+_SPEC_TYPES = ['draft-mtp', 'draft-simple', 'draft-eagle3', 'draft-dflash', 'draft-dflash2', 'draft-dspark',
+               'draft-lilicorr', 'ngram-mod', 'ngram-simple', 'ngram-map-k', 'ngram-map-k4v', 'ngram-cache', 'none']
 
 LLAMA_CPP_PARAMETERS = [
     {
@@ -342,6 +358,7 @@ LLAMA_CPP_PARAMETERS = [
             {'name': 'CPU MoE', 'id': 'cpu-moe', 'type': 'checkbox', 'default': False, 'description': 'Keep all Mixture of Experts (MoE) weights in the CPU. Environment variable: LLAMA_ARG_CPU_MOE', 'prefix': '-cmoe'},
             {'name': 'N CPU MoE', 'id': 'n-cpu-moe', 'type': 'number', 'default': '0', 'description': 'Keep the MoE expert weights of the first N layers in the CPU. Environment variable: LLAMA_ARG_N_CPU_MOE', 'prefix': '-ncmoe'},
             {'name': 'MoE Expert Cache (MiB)', 'id': 'moe-cache-mib', 'type': 'number', 'default': '1024', 'description': 'NEW (v0.7.0): GPU cache in MiB for the MoE experts kept in the CPU (-cmoe / -ncmoe). With several GPUs it is split among them like the layers (-ts). Up to ~2x faster generation when experts are offloaded; costs VRAM (default: 0, disabled). Experimental. The Tuning Wizard sweep can test it. Environment variable: LLAMA_ARG_MOE_CACHE_MIB', 'prefix': '--moe-cache-mib'},
+            {'name': 'MoE Cache CPU Share', 'id': 'moe-cache-cpu-share', 'type': 'number', 'default': '0.25', 'description': 'NEW (v1.0.0): once the MoE expert cache (--moe-cache-mib) is full, the share (0 to 1) of cache misses that the CPU computes from the experts in RAM instead of uploading them to the GPU (default: 0.00). Helps when the PCIe link is the bottleneck (e.g. x8 cards). The Tuning Wizard sweep can test it. Environment variable: LLAMA_ARG_MOE_CACHE_CPU_SHARE', 'prefix': '--moe-cache-cpu-share'},
             {'name': 'N CPU FFN (Dense)', 'id': 'n-cpu-ffn', 'type': 'number', 'default': '0', 'description': 'NEW: keep the dense FFN weights of the first N layers in the CPU (dense models; the -ncmoe equivalent for non-MoE). Usually faster than lowering -ngl because attention stays on the GPU. Environment variable: LLAMA_ARG_N_CPU_FFN', 'prefix': '-ncffn'},
             {'name': 'No KV Offload', 'id': 'no-kv-offload', 'type': 'checkbox', 'default': False, 'description': 'Keep the KV cache in system RAM instead of VRAM (default: KV offload enabled). Environment variable: LLAMA_ARG_KV_OFFLOAD', 'prefix': '-nkvo'},
             {'name': 'No Host Buffer', 'id': 'no-host', 'type': 'checkbox', 'default': False, 'description': 'Bypass the host buffer, allowing extra buffer types to be used. Environment variable: LLAMA_ARG_NO_HOST', 'prefix': '--no-host'},
@@ -357,7 +374,7 @@ LLAMA_CPP_PARAMETERS = [
             {'name': 'Batch Size', 'id': 'batch-size', 'type': 'number', 'default': '2048', 'description': 'Logical maximum batch size (default: 2048). Environment variable: LLAMA_ARG_BATCH', 'prefix': '-b'},
             {'name': 'UBatch Size', 'id': 'ubatch-size', 'type': 'number', 'default': '512', 'description': 'Physical maximum batch size (default: 512). Bigger values (1024/2048) usually speed up prompt processing at the cost of VRAM. Environment variable: LLAMA_ARG_UBATCH', 'prefix': '-ub'},
             {'name': 'Flash Attention', 'id': 'flash-attn', 'type': 'select', 'default': 'on', 'options': ['on', 'auto', 'off'], 'description': "Flash Attention ('on', 'off' or 'auto', default: auto). Environment variable: LLAMA_ARG_FLASH_ATTN", 'prefix': '-fa'},
-            {'name': 'Cache Type K', 'id': 'cache-type-k', 'type': 'select', 'default': 'q8_0', 'options': _KV_TYPES, 'description': 'KV cache data type for K (default: f16). q8_0 halves KV memory with minimal quality loss. Environment variable: LLAMA_ARG_CACHE_TYPE_K', 'prefix': '-ctk'},
+            {'name': 'Cache Type K', 'id': 'cache-type-k', 'type': 'select', 'default': 'q8_0', 'options': _KV_TYPES, 'description': 'KV cache data type for K (default: f16). q8_0 halves KV memory with minimal quality loss. f8_e4m3 (llama.cpp v1.0.0+): FP8 cache, about the same size as q8_0. Environment variable: LLAMA_ARG_CACHE_TYPE_K', 'prefix': '-ctk'},
             {'name': 'Cache Type V', 'id': 'cache-type-v', 'type': 'select', 'default': 'q8_0', 'options': _KV_TYPES, 'description': 'KV cache data type for V (default: f16). Quantized V needs Flash Attention. Environment variable: LLAMA_ARG_CACHE_TYPE_V', 'prefix': '-ctv'},
             {'name': 'Parallel Slots', 'id': 'parallel', 'type': 'number', 'default': '1', 'description': 'Number of server slots (default: -1 = auto). Use 1 for a single user to get all the context in one slot. Environment variable: LLAMA_ARG_N_PARALLEL', 'prefix': '-np'},
             {'name': 'KV Unified', 'id': 'kv-unified', 'type': 'checkbox', 'default': False, 'description': 'Use a single unified KV buffer shared across all sequences (default: enabled if number of slots is auto). Environment variable: LLAMA_ARG_KV_UNIFIED', 'prefix': '-kvu'},
@@ -373,7 +390,8 @@ LLAMA_CPP_PARAMETERS = [
         "collapsed": True,
         "parameters": [
             {'name': 'Load Mode', 'id': 'load-mode', 'type': 'select', 'default': 'auto', 'options': ['auto', 'none', 'mmap', 'mlock', 'mmap+mlock', 'dio'], 'description': 'Model loading mode (replaces --mmap/--no-mmap/--mlock). auto: mmap unless a device does not support it. none: read into memory (old --no-mmap). mmap: memory-map. mlock: keep in RAM. mmap+mlock. dio: DirectIO, fastest loading from NVMe when fully offloaded. Environment variable: LLAMA_ARG_LOAD_MODE', 'prefix': '-lm'},
-            {'name': 'Lazy Mode', 'id': 'lazy-mode', 'type': 'select', 'default': 'auto', 'options': ['auto', 'on', 'off'], 'description': 'On-demand reading of certain tensors (e.g. per-layer embeddings). on: read rows from disk on demand (requires mmap). auto: on only for tensors > 4 GiB. off: keep resident. Environment variable: LLAMA_ARG_LAZY_MODE', 'prefix': '-lzm'},
+            {'name': 'Lazy Mode', 'id': 'lazy-mode', 'type': 'select', 'default': 'auto', 'options': ['auto', 'on', 'off'], 'description': 'On-demand reading of certain tensors: the per-layer embedding (PLE / engram) tables of Qwen4, Gemma 4, DeepSeek 4.1 and Hunyuan V4 Flash. on: read rows from disk on demand, they never take RAM or VRAM (works with any --load-mode except on iGPUs without mmap). auto: on only for tensors > 4 GiB. off: keep resident in RAM. Keep the GGUF on a local NVMe drive. Environment variable: LLAMA_ARG_LAZY_MODE', 'prefix': '-lzm'},
+            {'name': 'Extra Shards / PLE', 'id': 'shard', 'type': 'text', 'default': '', 'description': 'NEW (v1.0.0): extra GGUF shards for the model, comma-separated; may live on other drives. --ple is an alias, used for external per-layer embedding ("engram") files, e.g. a different-precision engram for Qwen4. Environment variable: LLAMA_ARG_SHARD', 'prefix': '--shard'},
             {'name': 'NUMA', 'id': 'numa', 'type': 'select', 'default': 'distribute', 'options': ['distribute', 'isolate', 'numactl'], 'description': 'Attempt optimizations that help on some NUMA systems. Environment variable: LLAMA_ARG_NUMA', 'prefix': '--numa'},
             {'name': 'Check Tensors', 'id': 'check-tensors', 'type': 'checkbox', 'default': False, 'description': 'Check model tensor data for invalid values (default: false)', 'prefix': '--check-tensors'},
             {'name': 'Override KV', 'id': 'override-kv', 'type': 'text', 'default': '', 'description': 'Override model metadata by key, comma-separated. Types: int, float, bool, str. Example: tokenizer.ggml.add_bos_token=bool:false', 'prefix': '--override-kv'},
@@ -634,6 +652,12 @@ LLAMA_CPP_PARAMETERS = [
             {'name': 'Models Preset (Router)', 'id': 'models-preset', 'type': 'text', 'default': '', 'description': 'Path to INI file containing model presets for the router server', 'prefix': '--models-preset'},
             {'name': 'Models Max (Router)', 'id': 'models-max', 'type': 'number', 'default': '4', 'description': 'Maximum number of models loaded simultaneously by the router (default: 4, 0 = unlimited)', 'prefix': '--models-max'},
             {'name': 'No Models Autoload', 'id': 'no-models-autoload', 'type': 'checkbox', 'default': False, 'description': 'Router server: do not load models automatically', 'prefix': '--no-models-autoload'},
+            {'name': 'Models Memory Margin (Router)', 'id': 'models-memory-margin', 'type': 'number', 'default': '1024', 'description': 'NEW (v0.8.0): router server, MiB of device memory to keep free per device; least recently used models are unloaded until a new one fits (default: 0 = disabled)', 'prefix': '--models-memory-margin'},
+            {'name': 'Connect (P2P Tunnel)', 'id': 'connect', 'type': 'checkbox', 'default': False, 'description': 'NEW (v0.8.0, experimental): open a peer-to-peer tunnel to the server with llama-connect, reachable from outside the LAN (default: disabled). Set an API key.', 'prefix': '--connect'},
+            {'name': 'Connect Code', 'id': 'connect-code', 'type': 'text', 'default': '', 'description': 'Fixed 40-character code for --connect (default: a new one for each run)', 'prefix': '--connect-code'},
+            {'name': 'Media Allow Private URLs', 'id': 'media-allow-private-urls', 'type': 'checkbox', 'default': False, 'description': 'NEW (v1.0.0): allow http(s) media URLs (e.g. image_url) that point to local or private addresses (default: only public addresses)', 'prefix': '--media-allow-private-urls'},
+            {'name': 'TTS Language', 'id': 'tts-lang', 'type': 'text', 'default': '', 'description': 'NEW (v1.1.0): language (ISO 639-1) for audio generation (/tts, /v1/audio/speech); model-dependent', 'prefix': '--tts-lang'},
+            {'name': 'TTS Voice', 'id': 'tts-voice', 'type': 'text', 'default': '', 'description': 'NEW (v1.1.0): voice for audio generation; model-dependent (see GET /props "voices")', 'prefix': '--tts-voice'},
         ]
     },
     {
@@ -665,6 +689,9 @@ LLAMA_CPP_PARAMETERS = [
             {'name': 'MCP Servers JSON', 'id': 'mcp-servers-json', 'type': 'text', 'default': '', 'description': 'Inline JSON with MCP server definitions', 'prefix': '--mcp-servers-json'},
             {'name': 'Web UI MCP Proxy', 'id': 'ui-mcp-proxy', 'type': 'checkbox', 'default': False, 'description': 'Enable the Web UI MCP CORS proxy (experimental)', 'prefix': '--ui-mcp-proxy'},
             {'name': 'Agent Mode', 'id': 'agent', 'type': 'checkbox', 'default': False, 'description': 'Enable CORS proxy and all built-in tools (limits CORS to localhost)', 'prefix': '-ag'},
+            {'name': 'Web UI Agent (Browser Only)', 'id': 'ui-agent', 'type': 'checkbox', 'default': False, 'description': 'NEW (v1.1.0): agent mode in Llama Chat with nothing enabled on the server: only tools that run in the browser and MCP servers the browser reaches itself (no server tools, no MCP proxy)', 'prefix': '--ui-agent'},
+            {'name': 'MCP Proxy Allow Private URLs', 'id': 'ui-mcp-proxy-allow-private-urls', 'type': 'checkbox', 'default': False, 'description': 'NEW (v1.1.0): let the MCP CORS proxy reach local/LAN addresses (e.g. MCP servers on localhost). Anyone who can reach the proxy can then reach your local network.', 'prefix': '--ui-mcp-proxy-allow-private-urls'},
+            {'name': 'Allow Unauthenticated Tools', 'id': 'allow-unauthenticated-tools', 'type': 'checkbox', 'default': False, 'description': 'NEW (v1.0.0): allow server tools, MCP servers or the MCP proxy on a non-loopback address without an API key. Only for trusted networks.', 'prefix': '--allow-unauthenticated-tools'},
         ]
     },
     {

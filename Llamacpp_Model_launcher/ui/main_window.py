@@ -19,7 +19,7 @@ from Llamacpp_Model_launcher.core import (
 )
 from Llamacpp_Model_launcher.core.platform_utils import IS_WINDOWS, IS_MACOS, get_executable_name, get_default_model_path_example, kill_process_tree, is_ninfer_command, is_ninfer_params
 from Llamacpp_Model_launcher.core.workers import ApiRequestWorker, StabilityRequestWorker
-from Llamacpp_Model_launcher.core import llama_cli, benchmark_history
+from Llamacpp_Model_launcher.core import llama_cli, benchmark_history, load_watchdog
 
 from Llamacpp_Model_launcher.system_analyzer import SystemAnalyzer, normalize_pci_bus_id
 from Llamacpp_Model_launcher.tuning_wizard import TuningWizard
@@ -54,8 +54,18 @@ class MainWindow(QWidget):
         self.output_update_timer = QTimer(self)
         self.wizard_current_timeout = 300000
 
+        # Load phase of a wizard step: the step timeout starts only once the model is loaded; until
+        # then a progress watchdog decides whether the (silent) load is still alive.
+        self.load_watchdog_timer = QTimer(self)
+        self.load_watchdog_timer.setInterval(load_watchdog.POLL_INTERVAL_MS)
+        self._load_watchdog = None
+        self._activity_probe = None
+        self._wizard_step_timeout_ms = None
+        self._wizard_output_count = 0
+
         # Track KV cache entries for the current run
         self.captured_kv_entries = []
+        self.kv_probe_stopped = False
 
         # Track Resource Usage for Resource Guard
         self.detected_cpu_usage_mib = 0.0
@@ -68,7 +78,9 @@ class MainWindow(QWidget):
             r"(?<!prompt )\beval time\s*=\s*[\d.]+\s*ms\s*/\s*\d+\s*tokens\s*\([\s\d.]+\s*ms per token,\s*([\d.]+)\s*tokens per second\)"
         )
         self.idle_regex = re.compile(r"all slots are idle", re.IGNORECASE)
-        self.layer_count_regex = re.compile(r"n_layer\s*=\s*(\d+)", re.IGNORECASE)
+        # "print_info: n_layer               = 40". With -fit on (llama-server's default) the fit pass logs
+        # "id=0, n_layer= 0, ..." and "ngl_per_device[1].n_layer=42" first: require whitespace before '='.
+        self.layer_count_regex = re.compile(r"(?<![.\w])n_layer\s+=\s*(\d+)", re.IGNORECASE)
         self.context_length_regex = re.compile(r"[a-zA-Z0-9_.-]+\.context_length\s+u32\s+=\s+(\d+)", re.IGNORECASE)
 
         # Capture KV Cache stats (old format)
@@ -84,6 +96,10 @@ class MainWindow(QWidget):
                                            re.IGNORECASE)
         self.buffer_cuda_regex = re.compile(r"load_tensors:\s+CUDA(\d+) model buffer size\s+=\s+([\d.]+)\s+MiB",
                                             re.IGNORECASE)
+        # Printed after every KV / recurrent-state allocation ("sched_reserve:  CUDA0 compute buffer size = ...")
+        self.compute_buffer_regex = re.compile(r"compute buffer size\s*=")
+        # llama.cpp v1.1+: "add: tensor per_layer_token_embd.weight (size = 10986 MiB) lazy read enabled"
+        self.lazy_tensor_regex = re.compile(r"tensor\s+\S+\s+\(size\s*=\s*(\d+)\s+MiB\)\s+lazy read enabled")
 
         self.cuda_oom_regex_alloc = re.compile(
             r"allocating\s+([\d.]+)\s+MiB\s+on\s+device\s+(\d+):\s+cudaMalloc\s+failed:\s+out\s+of\s+memory",
@@ -125,6 +141,8 @@ class MainWindow(QWidget):
         self.wizard_awaiting_idle_signal = False
         self.wizard_idle_signal_received = False
         self.wizard_saw_soft_failure_artifact = False
+        self.wizard_last_loaded_vram = None
+        self.wizard_last_loaded_ram_free = None
         self.best_params_snapshot = ""
 
         self._init_ui()
@@ -155,6 +173,7 @@ class MainWindow(QWidget):
         self.wizard_timer.timeout.connect(self._process_next_wizard_step)
         self.output_update_timer.setInterval(100)
         self.output_update_timer.timeout.connect(self.flush_output_buffer)
+        self.load_watchdog_timer.timeout.connect(self._on_load_watchdog_tick)
 
     def _connect_signals(self):
         # Left Panel Signals
@@ -189,6 +208,7 @@ class MainWindow(QWidget):
 
         if self.benchmark_timeout_timer and self.benchmark_timeout_timer.isActive():
             self.benchmark_timeout_timer.stop()
+        self._stop_load_watchdog()
 
         self._benchmark_result_pending = False  # ignore a benchmark result arriving after the cancel
         self.unload_model()
@@ -215,12 +235,12 @@ class MainWindow(QWidget):
         try:
             data = self.process.readAllStandardOutput().data().decode('utf-8', errors='ignore');
             self.output_buffer += data
+            self._wizard_output_count += len(data)  # log activity counts as load progress
             if not self.output_update_timer.isActive(): self.output_update_timer.start()
 
             if self.analysis_results is not None:
                 # 1. Capture KV Stats (old format: llama_kv_cache line)
                 kv_matches = self.kv_cache_regex.finditer(self.output_buffer) if self.wizard_current_is_viability_check == 'kv_probe' else []
-                found_new_kv = False
                 for match in kv_matches:
                     try:
                         size_mib = float(match.group(1))
@@ -228,7 +248,6 @@ class MainWindow(QWidget):
                         entry = (size_mib, cells)
                         if entry not in self.captured_kv_entries:
                             self.captured_kv_entries.append(entry)
-                            found_new_kv = True
                             if cells > 0:
                                 total_mib = sum(e[0] for e in self.captured_kv_entries)
                                 mb_per_token = total_mib / cells
@@ -255,7 +274,6 @@ class MainWindow(QWidget):
                                 entry = (context_mib, device_label)
                                 if entry not in self.captured_kv_entries:
                                     self.captured_kv_entries.append(entry)
-                                    found_new_kv = True
                                     total_mib = sum(e[0] for e in self.captured_kv_entries if isinstance(e[0], (int, float)))
                                     if total_tokens > 0:
                                         mb_per_token = total_mib / total_tokens
@@ -264,29 +282,30 @@ class MainWindow(QWidget):
                         except (ValueError, IndexError):
                             pass
 
-                # Early Probe Exit
-                if found_new_kv and self.wizard_is_benchmarking and self.wizard_current_is_viability_check == "kv_probe":
+                # Early Probe Exit. Wait for the compute buffer line: it follows every cache allocation, and
+                # some models allocate several KV caches (Qwen4: attention + QSA indexer keys).
+                if (self.captured_kv_entries and not self.kv_probe_stopped and self.wizard_is_benchmarking
+                        and self.wizard_current_is_viability_check == "kv_probe"
+                        and self.compute_buffer_regex.search(self.output_buffer)):
+                    self.kv_probe_stopped = True
                     self.left_panel.append_output("[WIZARD] KV Cache stats captured. Stopping probe early.")
                     self.unload_model()
 
                 # 2. Resource Guard: Capture Model Buffers
-                # CPU
-                cpu_matches = self.buffer_cpu_regex.finditer(self.output_buffer)
-                for match in cpu_matches:
-                    try:
-                        self.detected_cpu_usage_mib += float(match.group(1))
-                    except ValueError:
-                        pass
+                # Recomputed from the whole log on every read (the buffer holds the full output of this
+                # load), so a buffer line is never counted twice.
+                # CPU. Lazily read tensors (Qwen4 / Gemma 4 per-layer embeddings, llama.cpp v1.1+) get their
+                # own CPU_Mapped buffer, but their rows are read from disk on demand and take no RAM.
+                cpu_mib = sum(float(m.group(1)) for m in self.buffer_cpu_regex.finditer(self.output_buffer))
+                lazy_mib = sum(float(m.group(1)) for m in self.lazy_tensor_regex.finditer(self.output_buffer))
+                self.detected_cpu_usage_mib = max(0.0, cpu_mib - lazy_mib)
 
                 # CUDA
-                cuda_matches = self.buffer_cuda_regex.finditer(self.output_buffer)
-                for match in cuda_matches:
-                    try:
-                        dev_id = int(match.group(1))
-                        size = float(match.group(2))
-                        self.detected_gpu_usage_mib[dev_id] = self.detected_gpu_usage_mib.get(dev_id, 0.0) + size
-                    except ValueError:
-                        pass
+                gpu_usage = {}
+                for match in self.buffer_cuda_regex.finditer(self.output_buffer):
+                    dev_id = int(match.group(1))
+                    gpu_usage[dev_id] = gpu_usage.get(dev_id, 0.0) + float(match.group(2))
+                self.detected_gpu_usage_mib = gpu_usage
 
                 # 3. Resource Guard: Active Protection
                 # If CPU usage is dangerously close to Free RAM, abort to prevent freezing
@@ -296,7 +315,10 @@ class MainWindow(QWidget):
                     should_check_resources = self.wizard.ensure_safe_overhead
 
                 if should_check_resources and self.detected_cpu_usage_mib > 0:
-                    free_ram_mib = self.analysis_results.get('ram', {}).get('free_gb', 0) * 1024
+                    # Fit tests leave the per-layer embedding table on disk (-lzm on); keep the RAM it will
+                    # take in the tuned configuration free
+                    free_ram_mib = (self.analysis_results.get('ram', {}).get('free_gb', 0) * 1024
+                                    - self._fit_test_ram_reserve_mib())
                     # 128 MB Safety Buffer for OS response
                     if self.detected_cpu_usage_mib > (free_ram_mib - 16):
                         print(
@@ -427,6 +449,8 @@ class MainWindow(QWidget):
         self.process = None;
         self.update_button_states()
 
+        self._stop_load_watchdog()
+
         if self.wizard_is_benchmarking:
             if self.benchmark_timeout_timer and self.benchmark_timeout_timer.isActive():
                 self.benchmark_timeout_timer.stop()
@@ -546,7 +570,8 @@ class MainWindow(QWidget):
                                 'cpu_mib': self.detected_cpu_usage_mib,
                                 'gpu_mib': self.detected_gpu_usage_mib
                             },
-                            'last_loaded_vram': self.wizard_last_loaded_vram
+                            'last_loaded_vram': self.wizard_last_loaded_vram,
+                            'ram_free_gb': self.wizard_last_loaded_ram_free
                         }
                         self._advance_wizard(result)
 
@@ -575,6 +600,12 @@ class MainWindow(QWidget):
                 self.left_panel.append_output(log_msg)
                 self.log_diagnostic(f"[DIAGNOSTICS] Server crashed. Sending failure result to wizard generator.")
                 self._advance_wizard(result)
+
+    def _fit_test_ram_reserve_mib(self):
+        """RAM (MiB) a running fit test does not use but the tuned configuration will (TuningWizard)."""
+        if self.wizard is None or self.wizard_current_is_viability_check != "ngl_testing":
+            return 0.0
+        return float(getattr(self.wizard, 'fit_test_ram_reserve_mib', 0.0) or 0.0)
 
     def _advance_wizard(self, send_value=None):
         """Sends a value to the wizard generator and processes the next action it yields."""
@@ -642,10 +673,7 @@ class MainWindow(QWidget):
             self.wizard_current_is_viability_check = "resource_probe"
             self.wizard_resource_probe_result = None
             self.load_model()
-
-            timeout = action.get('timeout_ms', 60000)
-            self._setup_benchmark_timer()
-            self.benchmark_timeout_timer.start(timeout)
+            self._start_wizard_load_phase(action.get('timeout_ms', 60000))
 
         elif action_type == 'extract_layer_count' or action_type == 'test_ngl_value' or action_type == 'load_and_benchmark' or action_type == 'probe_kv_stats':
             self.wizard_timer.stop()
@@ -674,10 +702,7 @@ class MainWindow(QWidget):
                 self._benchmark_result_pending = False
 
             self.load_model()
-            self._setup_benchmark_timer()
-            timeout = action.get('timeout_ms', 120000)
-            self.left_panel.append_output(f"[WIZARD] Setting test timeout to {timeout / 1000:.0f} seconds.")
-            self.benchmark_timeout_timer.start(timeout)
+            self._start_wizard_load_phase(action.get('timeout_ms', 120000))
         else:
             self.wizard_timer.start(100)
 
@@ -1025,6 +1050,7 @@ class MainWindow(QWidget):
 
     def load_model(self):
         self.wizard_last_loaded_vram = None  # Reset VRAM snapshot
+        self.wizard_last_loaded_ram_free = None
         self.left_panel.show_output_view()
         # Reset counters for resource guard
         self.detected_cpu_usage_mib = 0.0
@@ -1052,6 +1078,7 @@ class MainWindow(QWidget):
 
         # --- FIX: Reset KV capture list for new run ---
         self.captured_kv_entries = []
+        self.kv_probe_stopped = False
 
         log_msg = f"Working Dir: {effective_dir}\nExecuting Command: {command_str}\n\n" + "=" * 80 + "\n"
         if not self.wizard_generator: self.left_panel.clear_output();
@@ -1284,9 +1311,12 @@ class MainWindow(QWidget):
                                 all_gpu_parts.append(f"GPU {gid}: {free_mb:.0f} MiB free")
                             self.left_panel.append_output(f"[WIZARD] All GPUs: {' | '.join(all_gpu_parts)}")
 
+                    # Free RAM at the same moment: Phase 4.6 can reuse a fit test's measurements
+                    ram_free = analyzer.get_live_ram_usage()
+                    self.wizard_last_loaded_ram_free = ram_free
+
                     # --- Capture Resource Probe Data (Active State) ---
                     if self.wizard_current_is_viability_check == "resource_probe":
-                        ram_free = analyzer.get_live_ram_usage()
                         self.wizard_resource_probe_result = {
                             'success': True, 
                             'vram': self.wizard_last_loaded_vram, 
@@ -1311,8 +1341,8 @@ class MainWindow(QWidget):
             log_msg = "\n[INFO] Model is fully loaded."
             self.left_panel.append_output(log_msg)
             self.log_diagnostic(f"[DIAGNOSTICS] Detected 'model loaded' string.")
-
-
+            if self.wizard_is_benchmarking:
+                self._end_wizard_load_phase()
 
             # --- LIVE RESOURCE GUARD (Post-Load) ---
             # Active ONLY if user checked "Ensure Safe Resource Overhead" (or default True)
@@ -1320,9 +1350,12 @@ class MainWindow(QWidget):
                 try:
                     analyzer = SystemAnalyzer()
                     live_ram_gb = analyzer.get_live_ram_usage()
+                    reserve_gb = self._fit_test_ram_reserve_mib() / 1024.0
                     # 1.0 GB Safety Floor. We check > 0.0 to skip if psutil is missing (returns 0.0)
-                    if 0.0 < live_ram_gb < 1.0:
-                         self.left_panel.append_output(f"\n[RESOURCE GUARD] Post-load check failed: Only {live_ram_gb:.2f} GB RAM free (Limit: 1.0 GB). Aborting.")
+                    if 0.0 < live_ram_gb and live_ram_gb - reserve_gb < 1.0:
+                         reserve_note = (f", {reserve_gb:.1f} GB of it needed by the per-layer embedding table "
+                                         f"left on disk for this test" if reserve_gb else "")
+                         self.left_panel.append_output(f"\n[RESOURCE GUARD] Post-load check failed: Only {live_ram_gb:.2f} GB RAM free{reserve_note} (Limit: 1.0 GB). Aborting.")
                          self.log_diagnostic(f"[DIAGNOSTICS] Post-load Resource Guard triggered. RAM: {live_ram_gb:.2f} GB")
                          self.wizard_error_details = {
                             'type': 'resource_guard',
@@ -1446,6 +1479,9 @@ class MainWindow(QWidget):
         else:
             summary += "\nGPUs: No compatible GPUs detected"
         summary += f"\nModel Size: {final_results.get('model_size_gb', 'N/A')} GB"
+        if final_results.get('model_ple_gb'):
+            summary += (f" for GPU + {final_results['model_ple_gb']} GB per-layer embeddings kept off the GPU "
+                        f"(file: {final_results.get('model_file_size_gb', 'N/A')} GB)")
         summary += f"\nModel Arch: {final_results.get('model_architecture', 'N/A')}"
         summary += "\n" + "-" * 72
         self.left_panel.append_output(summary)
@@ -1518,25 +1554,103 @@ class MainWindow(QWidget):
                 'draft_acceptance': round(acc, 3) if acc is not None else None,
                 'prompt_tokens': result.get('prompt_tokens'),
             })
+            # VRAM while the server is still loaded: the sweep rejects candidates (f16 KV, larger -ub or MoE
+            # cache...) that leave a GPU under the user's free-VRAM floor.
+            try:
+                result['vram'] = SystemAnalyzer().get_live_vram_usage()
+            except Exception as e:
+                self.log_diagnostic(f"[DIAGNOSTICS] VRAM capture after benchmark failed: {e}")
         self._handle_benchmark_result(result)
+
+    # --- Load phase: progress watchdog instead of a wall-clock timeout ---
+    def _start_wizard_load_phase(self, step_timeout_ms):
+        """Starts watching a wizard launch. The step timeout only starts once the model has loaded:
+        llama-server is silent while it copies weights, and a slow disk can take many minutes."""
+        self._setup_benchmark_timer()
+        self.benchmark_timeout_timer.stop()
+        self._stop_load_watchdog()
+        self._wizard_step_timeout_ms = step_timeout_ms
+        if self.process is None:
+            # load_model() bailed out before starting anything: keep the old plain timeout
+            self.benchmark_timeout_timer.start(step_timeout_ms)
+            return
+        self._activity_probe = load_watchdog.ProcessActivityProbe(self.process.processId())
+        self._load_watchdog = load_watchdog.LoadWatchdog()
+        self._load_watchdog.tick(self._activity_probe.sample(), self._wizard_output_count)  # baseline
+        self.left_panel.append_output(
+            f"[WIZARD] Waiting for the model to load (watched for disk/CPU activity: stops after "
+            f"{load_watchdog.STALL_SECONDS} s without activity or "
+            f"{load_watchdog.MAX_LOAD_SECONDS // 60} min in total). "
+            f"Test timeout once loaded: {step_timeout_ms / 1000:.0f} s.")
+        self.load_watchdog_timer.start()
+
+    def _end_wizard_load_phase(self):
+        """Model loaded: stop the watchdog and start the step timeout."""
+        if self._load_watchdog is None:
+            return
+        elapsed = self._load_watchdog.elapsed()
+        self._stop_load_watchdog()
+        if elapsed >= 30:
+            self.left_panel.append_output(f"[WIZARD] Model loaded in {load_watchdog.format_duration(elapsed)}.")
+        self._setup_benchmark_timer()
+        self.benchmark_timeout_timer.start(self._wizard_step_timeout_ms or 120000)
+
+    def _stop_load_watchdog(self):
+        self.load_watchdog_timer.stop()
+        self._load_watchdog = None
+        self._activity_probe = None
+
+    def _on_load_watchdog_tick(self):
+        watchdog = self._load_watchdog
+        if watchdog is None or self.process is None or not self.wizard_is_benchmarking:
+            self._stop_load_watchdog()
+            return
+        state = watchdog.tick(self._activity_probe.sample(), self._wizard_output_count)
+        if state == watchdog.OK:
+            if watchdog.should_report():
+                activity = ("server active" if watchdog.measurable
+                            else "activity not measurable: install psutil")
+                self.left_panel.append_output(
+                    f"[WIZARD] Still loading the model: {load_watchdog.format_duration(watchdog.elapsed())} "
+                    f"elapsed ({activity}).")
+            return
+        self._stop_load_watchdog()
+        if state == watchdog.STALLED:
+            msg = (f"[WIZARD ERROR] Model load stalled: no disk, CPU or log activity for "
+                   f"{load_watchdog.format_duration(watchdog.idle_for())}.")
+            details = {'type': 'load_stalled'}
+        else:
+            msg = (f"[WIZARD ERROR] Model load still running after "
+                   f"{load_watchdog.format_duration(watchdog.elapsed())}; giving up on this step.")
+            details = {'type': 'load_timeout'}
+        self.log_diagnostic(f"[DIAGNOSTICS] Load watchdog: {details['type']}")
+        self._fail_wizard_step(msg, details)
 
     def _check_benchmark_timeout(self):
         if self.wizard_is_benchmarking:
-            self.benchmark_timeout_timer.stop()
-            log_msg = "[WIZARD ERROR] Step timed out."
+            msg = None
             if self.wizard_current_is_viability_check == "layer_extraction":
-                log_msg = "[WIZARD ERROR] Timed out waiting for model metadata."
-                self.unload_model()
+                msg = "[WIZARD ERROR] Timed out waiting for model metadata."
             elif self.wizard_current_is_viability_check == "ngl_testing":
-                log_msg = "[WIZARD INFO] NGL test timed out, assuming load failure."
-                self.unload_model()
+                msg = "[WIZARD INFO] Inference test timed out after the model loaded, assuming failure."
             elif not self.wizard_current_is_viability_check:
-                log_msg = "[WIZARD ERROR] Benchmark timed out."
-                self._benchmark_result_pending = False
-                self._handle_benchmark_result({'success': False, 'error': 'Benchmark timed out'})
-            else:
-                self.unload_model()  # kv/resource probes: process_finished advances the wizard
-            self.left_panel.append_output(log_msg)
+                msg = "[WIZARD ERROR] Benchmark timed out."
+            self._fail_wizard_step(msg or "[WIZARD ERROR] Step timed out.", None)
+
+    def _fail_wizard_step(self, log_msg, error_details):
+        """Ends the current wizard step as failed (timeout, stalled load)."""
+        if self.benchmark_timeout_timer:
+            self.benchmark_timeout_timer.stop()
+        if error_details and self.wizard_current_is_viability_check and self.wizard_error_details is None:
+            self.wizard_error_details = error_details
+        if not self.wizard_current_is_viability_check:
+            self._benchmark_result_pending = False
+            error = 'Model load stalled' if error_details else 'Benchmark timed out'
+            self._handle_benchmark_result({'success': False, 'error': error})
+        else:
+            # layer extraction / NGL test / probes: process_finished reports the failure to the wizard
+            self.unload_model()
+        self.left_panel.append_output(log_msg)
 
     def _handle_benchmark_result(self, result):
         if self.benchmark_timeout_timer and self.benchmark_timeout_timer.isActive(): self.benchmark_timeout_timer.stop()

@@ -5,8 +5,10 @@ Wrapper around `llama-fit-params` (llama.cpp v0.6+), the tool behind llama-serve
 It reads only the GGUF metadata, so it answers in a second or two even for 100 GB models,
 instead of loading the weights like a real server launch. Results go to stdout, logs to stderr:
 
-    llama-fit-params -m model.gguf -c 0 -np 1
+    llama-fit-params -m model.gguf -np 1
     -c 262144 -ngl 65 -ts 31,34                      <- fitted CLI arguments
+
+    (no -c: since llama.cpp v1.1.1 an explicit '-c 0' means "full context, never reduce it")
 
     llama-fit-params -m model.gguf -c 4096 -fitp on
     CUDA0 7252 205 268                               <- device, model, context, compute (MiB)
@@ -35,9 +37,11 @@ _FORWARD_VALUE_FLAGS = {
     '--spec-type', '--spec-draft-n-max', '-ngld', '--spec-draft-ngl', '--gpu-layers-draft', '--n-gpu-layers-draft',
     '-devd', '--spec-draft-device', '--device-draft',
     '-ctkd', '--cache-type-k-draft', '--spec-draft-type-k', '-ctvd', '--cache-type-v-draft', '--spec-draft-type-v',
-    '--spec-draft-n-ubatch',
+    '--spec-draft-n-ubatch', '--moe-cache-cpu-share',
+    # Loading: lazy PLE tables are mapped from disk instead of allocated; extra shards add tensors
+    '-lm', '--load-mode', '-lzm', '--lazy-mode', '--shard', '--ple',
 }
-_FORWARD_SWITCHES = {'-cmoe', '--cpu-moe', '-nkvo', '--no-kv-offload', '--swa-full'}
+_FORWARD_SWITCHES = {'-cmoe', '--cpu-moe', '-nkvo', '--no-kv-offload', '--swa-full', '-nr', '--no-repack'}
 
 _FITP_LINE = re.compile(r'^\s*(\S+)\s+(\d+)\s+(\d+)\s+(\d+)\s*$')
 _FITTED_LINE = re.compile(r'^\s*(-c\s+\S+.*)$')
@@ -108,7 +112,8 @@ def parse_fitted_args(stdout):
 
 def fit_suggestion(llamacpp_dir, params, kv_type_k=None, kv_type_v=None):
     """llama.cpp's own fitted -c/-ngl/-ts(/-ncmoe...) for the model, or {} if unavailable."""
-    extra = ['-c', '0', '-np', '1']
+    # No -c: llama.cpp starts from the trained context and reduces it to fit (down to --fit-ctx)
+    extra = ['-np', '1']
     if kv_type_k:
         extra += ['-ctk', kv_type_k]
     if kv_type_v:
